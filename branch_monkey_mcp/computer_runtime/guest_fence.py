@@ -58,11 +58,12 @@ def share_dir() -> Optional[str]:
     return os.path.realpath(cand) if os.path.isdir(cand) else None
 
 
-def _tool_read_dirs(path_value: str) -> List[str]:
+def _tool_read_dirs(path_value: str, with_links: bool = False) -> List[str]:
     """Directories under a home that hold tools on PATH, plus where their
     symlinks point (claude → ~/.local/share/claude/versions/…). Read-only."""
     roots = _home_roots()
     out: List[str] = []
+    links: List[str] = []
 
     def add(d: str) -> None:
         d = os.path.realpath(d)
@@ -77,6 +78,9 @@ def _tool_read_dirs(path_value: str) -> List[str]:
             f = os.path.join(d, name)
             if os.path.islink(f) or os.path.isfile(f):
                 target = os.path.realpath(f)
+                for link in _links_on_the_way(f):
+                    if _under(os.path.dirname(link), roots) and link not in links:
+                        links.append(link)
                 # The package dir, not just the bin dir (node needs its lib/),
                 # but never a whole top-level folder like ~/.local or ~/.bun:
                 # those hold other apps' data too.
@@ -85,7 +89,37 @@ def _tool_read_dirs(path_value: str) -> List[str]:
                 add(pkg if _depth_in_home(pkg) >= 2 else parent)
     # A PATH dir that is itself a top-level home folder (rare) stays; drop any
     # entry that would expose a whole home-level folder like ~/.local.
-    return [d for d in out if _depth_in_home(d) >= 2 or os.path.basename(d) == "bin"]
+    dirs = [d for d in out if _depth_in_home(d) >= 2 or os.path.basename(d) == "bin"]
+    # Links are for the macOS sandbox, which checks the link's own path.
+    return dirs + [l for l in links if l not in dirs] if with_links else dirs
+
+
+def _links_on_the_way(path: str) -> List[str]:
+    """Every symlink the system follows to reach a tool, as the path of the
+    link itself. uv's python is python → ~/.local/share/uv/python/cpython-3.12-…
+    /bin/python3.12, where "cpython-3.12-…" is a link to "cpython-3.12.13-…".
+    The fence allowed only the end folder, so the link in the middle could not
+    be read and the tool did not start ("Operation not permitted")."""
+    found: List[str] = []
+    seen = set()
+    todo = [os.path.abspath(path)]
+    while todo and len(seen) < 40:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        parts = p.split(os.sep)
+        for i in range(2, len(parts) + 1):
+            part = os.sep.join(parts[:i])
+            if os.path.islink(part):
+                if part not in found:
+                    found.append(part)
+                dest = os.readlink(part)
+                if not os.path.isabs(dest):
+                    dest = os.path.join(os.path.dirname(part), dest)
+                todo.append(os.path.normpath(os.path.join(dest, *parts[i:])))
+                break
+    return found
 
 
 def _depth_in_home(path: str) -> int:
@@ -132,7 +166,7 @@ def seatbelt_profile(workspace: str, path_value: str) -> str:
     all writes, then open the workspace, shared folder and tool dirs again."""
     ws = os.path.realpath(workspace)
     share = share_dir()
-    tools = _tool_read_dirs(path_value)
+    tools = _tool_read_dirs(path_value, with_links=True)
     lines = [
         "(version 1)",
         "(allow default)",

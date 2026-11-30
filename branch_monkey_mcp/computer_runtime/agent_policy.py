@@ -205,7 +205,7 @@ def seatbelt_profile(cwd: str, path_value: str, policy: Dict[str, object]) -> st
             lines.append(f"(allow file-read* file-write* ({kind} {_sb(p)}))")
         # Keychain files: the login item the agent CLIs read through `security`.
         lines.append(f"(allow file-read* (subpath {_sb(os.path.join(home, 'Library/Keychains'))}))")
-        for d in guest_fence._tool_read_dirs(path_value):
+        for d in guest_fence._tool_read_dirs(path_value, with_links=True):
             lines.append(f"(allow file-read* (subpath {_sb(d)}))")
     for b in [_real(x) for x in policy.get("closed_folders", [])] + blocked_paths(policy):  # type: ignore[operator]
         lines.append(f"(deny file-read* file-write* (subpath {_sb(b)}))")
