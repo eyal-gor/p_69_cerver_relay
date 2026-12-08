@@ -64,6 +64,7 @@ OPTIONAL_BINARIES = (
     "codex",
     "claude",
     "grok",
+    "freehand",
     "npm",
     "go",
     "python3",

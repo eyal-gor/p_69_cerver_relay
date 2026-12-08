@@ -2947,8 +2947,8 @@ def main():
     parser.add_argument(
         "--cli",
         default=None,
-        choices=["claude", "codex", "grok"],
-        help="Set default AI CLI provider (claude, codex, or grok)"
+        choices=["claude", "codex", "grok", "freehand"],
+        help="Set default AI CLI provider (claude, codex, grok, or freehand)"
     )
     parser.add_argument(
         "--cerver-url",

@@ -1674,6 +1674,136 @@ class OllamaProvider(CliProvider):
         return text.startswith(("warn:", "Warning:", "DeprecationWarning"))
 
 
+class FreehandProvider(CliProvider):
+    """Microsoft Freehand (``freehand``, github.com/microsoft/FreeHand).
+
+    A harness that leaves the decisions to the model: one bash tool, a
+    ~200-word prompt, and a context the model manages itself. It signs in
+    with ChatGPT (``freehand login``) or an OpenAI / Anthropic key.
+
+    Headless runs use ``freehand -p TASK --json``: one JSON object per line
+    (``session`` first, ``text`` deltas, ``tool_start`` / ``tool_end``,
+    ``result`` last; schema 1). Freehand has no sandbox and nothing asks
+    before a command runs, which is what a headless run wants; the relay's
+    own guest fence still applies on shared computers.
+    """
+
+    name = "freehand"
+    display_name = "Freehand (Microsoft)"
+    install_hint = "pip install freehand-ai (or uv tool install freehand-ai), then run `freehand login`"
+    install_cmd = ["pip3", "install", "--user", "freehand-ai"]
+    health_cmd = ["freehand", "--version"]
+
+    def __init__(self):
+        # text arrives as deltas; the transcript wants whole messages.
+        self._text: List[str] = []
+        self._tool_n = 0
+
+    def is_available(self) -> Optional[str]:
+        """Return the resolved path to the ``freehand`` binary, or None."""
+        return _resolve_cli("freehand")
+
+    def get_auth_status(self) -> dict:
+        """Freehand keeps its own sign-in under ~/.freehand; a missing one
+        only shows when a run exits with status 2 ("could not start")."""
+        if not self.is_available():
+            return {"authenticated": False, "method": "none", "detail": "CLI not installed"}
+        home = Path(os.environ.get("FREEHAND_HOME") or (Path.home() / ".freehand"))
+        if home.exists() and any(home.iterdir()):
+            return {"authenticated": True, "method": "oauth", "detail": "Freehand is set up (run `freehand login` to change)"}
+        return {"authenticated": False, "method": "none", "detail": "Not signed in — run `freehand login`"}
+
+    def get_auth_env(self) -> Dict[str, str]:
+        """No key injected: Freehand uses its own stored sign-in."""
+        return {}
+
+    def _command(self, prompt, system_prompt=None, model=None, session_id=None, json_out=True):
+        # Freehand has no system-prompt flag, so it is folded into the task (same as Codex).
+        full = f"{system_prompt}\n\n---\n\n{prompt}" if system_prompt else prompt
+        args = ["freehand"]
+        if session_id:
+            args.extend(["--resume", session_id])
+        args.extend(["-p", full])
+        if json_out:
+            args.append("--json")
+        if model:
+            args.extend(["--model", model])
+        return CliCommand(args=args, env_overrides={"CLAUDECODE": None})
+
+    def build_run_command(self, prompt, system_prompt=None, model=None):
+        """Streaming headless run (``--json``)."""
+        return self._command(prompt, system_prompt, model)
+
+    def build_text_command(self, prompt, system_prompt=None, use_mcp=False):
+        """One-shot run: the summary on stdout. ``use_mcp`` is unused."""
+        return self._command(prompt, system_prompt, json_out=False)
+
+    def build_resume_command(self, prompt, session_id, system_prompt=None, model=None):
+        """Next message of a Freehand session, by the id from its ``session`` event."""
+        return self._command(prompt, system_prompt, model, session_id)
+
+    def build_oneshot_command(self, prompt):
+        """Single fresh streaming run."""
+        return self._command(prompt)
+
+    def _flush(self) -> Optional[dict]:
+        text = "".join(self._text).strip()
+        self._text = []
+        if not text:
+            return None
+        return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
+
+    def normalize_event(self, raw_json):
+        """Translate Freehand's ``--json`` events to Claude's stream-json vocabulary."""
+        kind = raw_json.get("type")
+        if kind == "session":
+            self._text = []
+            return {"type": "system", "subtype": "init", "session_id": raw_json.get("id", ""), "provider": "freehand"}
+        if kind == "text":
+            self._text.append(raw_json.get("delta") or "")
+            return None
+        if kind == "model_call":
+            # a new request to the model: what streamed before it is one finished message
+            return self._flush()
+        if kind == "tool_start":
+            pending = self._flush()
+            self._tool_n += 1
+            use = {"type": "tool_use", "id": f"freehand_{self._tool_n}",
+                   "name": raw_json.get("name") or "bash", "input": raw_json.get("args") or {}}
+            content = (pending["message"]["content"] if pending else []) + [use]
+            return {"type": "assistant", "message": {"content": content}}
+        if kind == "tool_end":
+            res = raw_json.get("result")
+            return {"type": "user", "message": {"content": [{
+                "type": "tool_result", "tool_use_id": f"freehand_{self._tool_n}",
+                "content": res if isinstance(res, str) else json.dumps(res)[:20000],
+            }]}}
+        if kind == "retry":
+            # a failed model call is tried again and its text is streamed again
+            self._text = []
+            return None
+        if kind == "result":
+            self._text = []
+            status = raw_json.get("status", "")
+            text = raw_json.get("summary") or ""
+            out = {"type": "result", "result": text, "usage": raw_json.get("usage") or {}}
+            if raw_json.get("model"):
+                out["model"] = raw_json["model"]
+            if any(w in str(status).lower() for w in ("error", "fail", "limit", "interrupt")):
+                out["is_error"] = True
+                out["result"] = text or f"[freehand] {status}"
+            return out
+        return None   # reasoning, context_edit, compaction: not part of the transcript
+
+    def extract_session_id(self, event):
+        """Return the Freehand session id from a raw or normalized start event."""
+        if event.get("type") == "session":
+            return event.get("id")
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            return event.get("session_id")
+        return None
+
+
 # --- Provider Registry ---
 
 _PROVIDERS: Dict[str, CliProvider] = {
@@ -1682,6 +1812,7 @@ _PROVIDERS: Dict[str, CliProvider] = {
     "grok": GrokProvider(),
     "gemma": GemmaProvider(),
     "ollama": OllamaProvider(),
+    "freehand": FreehandProvider(),
 }
 
 # Fallback default when no persistent config exists
