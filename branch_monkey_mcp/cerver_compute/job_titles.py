@@ -54,6 +54,11 @@ def _name(name: Optional[str]) -> str:
     """The session's own name, when a person or a workflow gave it one."""
     n = " ".join((name or "").split())
     n = re.sub(r"^(workflow|job|cron)\s*:\s*", "", n, flags=re.I)
+    parts = n.split(" · ")
+    if re.match(r"[\w-]+:[0-9a-f-]{20,}$", parts[0]):  # kompany-cron:<id>: only the step says anything
+        n = " · ".join(parts[1:])
+    if n.lower() in ("workflow shell step", "workflow", "step", "run", "load", "chat", "shell"):
+        return ""
     if not n or _PROMPT.search(n) or _SHELL.match(n) or re.match(r"(cerver|session|untitled|sandbox)\b", n, re.I) or re.fullmatch(r"[0-9a-f-]{8,}", n):
         return ""
     if re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)+", n):  # find-customers

@@ -23,11 +23,12 @@ def test_old_rows_have_only_the_first_words():
 
 def test_the_session_name_wins():
     assert t.title(cmd("THE COMPANY: x"), "workflow: Email Outreach") == "Email Outreach"
+    assert t.title(cmd("THE COMPANY: x"), "Bottleneck · Decide") == "Bottleneck · Decide"
     assert t.title("hi", "find-customers", shell=False) == "Find customers"
 
 
 def test_names_that_say_nothing_are_skipped():
-    for n in ("cerver session", "7aa6cf99-6067-4b2b-902c-8a4194fcabd2", "cd /tmp && ls", ""):
+    for n in ("cerver session", "7aa6cf99-6067-4b2b-902c-8a4194fcabd2", "cd /tmp && ls", "", "workflow shell step", "step", "kompany-cron:5494586e-ecfa-4e26-949b-522269298415 · run"):
         assert t.title(cmd("Write 5 ads."), n) == "Write 5 ads"
 
 
