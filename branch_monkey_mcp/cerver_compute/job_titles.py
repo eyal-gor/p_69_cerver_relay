@@ -35,8 +35,8 @@ def _prompt(text: str, whole: bool) -> str:
     if re.match(r"the previous step returned", t, re.I):
         return "Continue from the previous step"
     head = re.match(r"([A-Z][A-Z' ]{3,60}?)\s*(?:\(|:|$)", t)
-    if head:  # data first, request later: name the data
-        return "Review " + head.group(1).strip().lower()
+    if head:  # data first, request later: a heading doesn't say what the job was
+        return "AI step (no name given)"
     return _sentence(t, whole)
 
 

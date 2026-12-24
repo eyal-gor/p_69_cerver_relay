@@ -32,7 +32,7 @@ def test_names_that_say_nothing_are_skipped():
 
 
 def test_data_first_prompts_and_goals():
-    assert t.title(cmd("THE COMPANY:\nTHE CONSTRAINT NOW (where")) == "Review the company"
+    assert t.title(cmd("THE COMPANY:\nTHE CONSTRAINT NOW (where")) == "AI step (no name given)"
     assert t.title(cmd('SITUATION:\n{\n "goal": "Email Outreach paused", "x": 1}')) == "Email Outreach paused"
     assert t.title(cmd("The previous step returned JSON in {")) == "Continue from the previous step"
 
