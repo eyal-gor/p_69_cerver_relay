@@ -30,6 +30,11 @@ def _sentence(text: str, whole: bool = True) -> str:
 def _prompt(text: str, whole: bool) -> str:
     t = text.strip()
     goal = re.search(r'"goal"\s*:\s*"((?:[^"\\]|\\.)*)', t[:2000])
+    paused = goal and re.match(r"(.{3,60}?) paused at\b", goal.group(1))
+    if paused:
+        return paused.group(1) + " (paused)"
+    if re.match(r"reply with (exactly|only)\b", t, re.I):
+        return "Quick test"
     if goal:
         return _sentence(goal.group(1).replace('\\"', '"'), whole or len(goal.group(0)) < len(t[goal.start():]))
     if re.match(r"the previous step returned", t, re.I):

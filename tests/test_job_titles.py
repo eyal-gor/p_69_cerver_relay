@@ -52,3 +52,8 @@ def test_a_message_to_an_agent_stays_as_written():
 def test_broken_text_does_not_break_the_list():
     assert t.title("x <<'CERVER_PROMPT_B64' ////") == "AI step"
     assert t.title("", None) == "Run a command"
+
+
+def test_paused_systems_and_quick_tests():
+    assert t.title(cmd('SITUATION: {\n "goal": "Email Outreach paused at \\"send\\": approve?"}')) == "Email Outreach (paused)"
+    assert t.title(cmd("Reply with exactly: OK")) == "Quick test"
