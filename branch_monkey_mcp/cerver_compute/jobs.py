@@ -13,6 +13,8 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+from . import job_titles
+
 FILE = os.path.expanduser("~/.cerver/relay-jobs.jsonl")
 KEEP = 300
 _lock = threading.Lock()
@@ -26,6 +28,7 @@ def note_session(sandbox_id: str, engine: str, metadata: Optional[Dict[str, Any]
     origin = m.get("source") or m.get("surface") or m.get("run_kind") or ""
     _sessions[sandbox_id] = {
         "engine": engine,
+        "name": m.get("session_name") or "",
         "cli": m.get("cli_tool") or m.get("harness") or engine,
         "from": "someone you invited" if pool else (m.get("from_machine") or m.get("origin_machine") or origin or "you"),
         "project": m.get("project_slug") or "",
@@ -37,7 +40,13 @@ def start(sandbox_id: str, task: str, info: Optional[Dict[str, Any]] = None) -> 
     jid = uuid.uuid4().hex[:10]
     s = {"engine": "", "cli": "", "from": "", "project": "", "session": "", **_sessions.get(sandbox_id, {}), **(info or {})}
     words = " ".join((task or "").split())
-    _running[jid] = {"id": jid, "at": time.time(), "task": words[:160], **s, "status": "running"}
+    name = s.pop("name", "")
+    shell = s.get("cli") == "shell"
+    _running[jid] = {
+        "id": jid, "at": time.time(), "task": words[:160], **s, "status": "running",
+        "title": job_titles.title(task or "", name, shell),
+        "kind": job_titles.kind(task or "") if shell else "",
+    }
     return jid
 
 
@@ -65,6 +74,14 @@ def end(jid: str, ok: bool, error: str = "") -> None:
             pass
 
 
+def _titled(j: Dict[str, Any]) -> Dict[str, Any]:
+    """Jobs logged before titles existed get one from the first words that were kept."""
+    if j.get("title"):
+        return j
+    task, shell = j.get("task") or "", j.get("cli") == "shell"
+    return {**j, "title": job_titles.title(task, None, shell, whole=len(task) < 160), "kind": job_titles.kind(task) if shell else ""}
+
+
 def recent(n: int = 50) -> Dict[str, Any]:
     done: List[Dict[str, Any]] = []
     try:
@@ -80,7 +97,7 @@ def recent(n: int = 50) -> Dict[str, Any]:
     today = [j for j in done if j.get("at", 0) >= day]
     return {
         "running": list(_running.values()),
-        "jobs": list(reversed(done[-n:])),
+        "jobs": [_titled(j) for j in reversed(done[-n:])],
         "today": {
             "jobs": len(today),
             "done": sum(1 for j in today if j.get("status") == "done"),
