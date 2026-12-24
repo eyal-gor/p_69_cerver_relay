@@ -57,3 +57,9 @@ def test_broken_text_does_not_break_the_list():
 def test_paused_systems_and_quick_tests():
     assert t.title(cmd('SITUATION: {\n "goal": "Email Outreach paused at \\"send\\": approve?"}')) == "Email Outreach (paused)"
     assert t.title(cmd("Reply with exactly: OK")) == "Quick test"
+
+
+def test_company_and_system_names_stay_whole():
+    for n in ("TeamChess · Follow-up Nurture", "Original. · Daily Brief", "Kompany · Cody – Developer", "Open Office · Nes Ziona · Daily Brief"):
+        assert t.title("ls", n) == n
+    assert t.title("ls", "Email Follow-up") == "Email Follow-up"

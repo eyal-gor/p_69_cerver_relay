@@ -8,7 +8,7 @@ import re
 from typing import Optional
 
 _PROMPT = re.compile(r"_PROMPT_B64'?\s+([A-Za-z0-9+/=\s]+)")
-_SHELL = re.compile(r"^(set -|cd |export |for |if |\w+=|[\w./~-]+ .*(\||&&|;|--?\w)|(node|python3?|bash|sh|git|npm|npx|bun|curl|ls|cat|echo) )")
+_SHELL = re.compile(r"^(set -|cd |export |for |if |\w+=|[\w./~-]+ .*(\||&&|;|\s--?\w)|(node|python3?|bash|sh|git|npm|npx|bun|curl|ls|cat|echo) )")
 _SCRIPT = re.compile(r"([\w-]+)\.(?:mjs|cjs|js|ts|py|sh|rb)\b")
 MAX = 90
 
@@ -64,6 +64,8 @@ def _name(name: Optional[str]) -> str:
         n = " · ".join(parts[1:])
     if n.lower() in ("workflow shell step", "workflow", "step", "run", "load", "chat", "shell"):
         return ""
+    if " · " in n and not _PROMPT.search(n):  # "Company · System", as the workflow's owner named it
+        return n if len(n) <= MAX else n[:MAX].rsplit(" ", 1)[0] + "…"
     if not n or _PROMPT.search(n) or _SHELL.match(n) or re.match(r"(cerver|session|untitled|sandbox)\b", n, re.I) or re.fullmatch(r"[0-9a-f-]{8,}", n):
         return ""
     if re.fullmatch(r"[a-z0-9]+(-[a-z0-9]+)+", n):  # find-customers
