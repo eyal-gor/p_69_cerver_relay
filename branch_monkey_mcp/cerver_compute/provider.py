@@ -160,8 +160,8 @@ async def create_provider_session(
     if not isinstance(agents_md, str):
         agents_md = None
     folders = None
+    from ..computer_runtime import project_scope
     if not pool_session:
-        from ..computer_runtime import project_scope
         payload["working_dir"], folders = project_scope.resolve(metadata or {}, payload["working_dir"])
         project_scope.remember(cerver_session_id, folders)
     created = await agent_manager.create(
@@ -180,6 +180,7 @@ async def create_provider_session(
         pool_session=pool_session,
         agents_md=agents_md,
         folders=folders,
+        owner=project_scope.is_owner(metadata or {}),
     )
 
     agent_id = created.get("id")

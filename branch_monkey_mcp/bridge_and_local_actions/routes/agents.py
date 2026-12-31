@@ -318,9 +318,10 @@ async def execute_task(request: TaskExecuteRequest):
     This endpoint is called by the relay when a user triggers a task run.
     The task is executed in the specified local_path.
     """
-    # Use local_path if provided, otherwise fall back to default working dir
+    # No folder named: agent_manager.create decides. The folder the relay
+    # happens to run in says nothing about the project.
     print(f"[TaskExecute] Received local_path from request: {request.local_path}")
-    working_dir = request.local_path or get_default_working_dir()
+    working_dir = request.local_path or None
     print(f"[TaskExecute] Resolved working_dir: {working_dir}")
 
     # Verify the directory exists
@@ -349,6 +350,7 @@ async def execute_task(request: TaskExecuteRequest):
         cli_tool=request.cli_tool
     )
 
+    working_dir = working_dir or result.get("work_dir")
     return {
         "success": True,
         "agent_id": result.get("id"),
@@ -393,7 +395,7 @@ async def run_agent(request: RunAgentRequest):
     The agent's system_prompt is passed via --append-system-prompt,
     and the instructions are the user message via -p.
     """
-    working_dir = request.working_dir or get_default_working_dir()
+    working_dir = request.working_dir or None  # as in execute_task
 
     if working_dir and not os.path.isdir(working_dir):
         raise HTTPException(

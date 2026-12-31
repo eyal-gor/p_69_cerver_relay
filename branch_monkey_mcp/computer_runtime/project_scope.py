@@ -11,17 +11,22 @@ CERVER_PROJECT_FOLDERS, and an agent also in its instructions (folders_note).
 
 A session sees its project's folders and nothing else of the owner's: not
 other projects, not ~/.ssh, not the keys in the relay's own environment. The
-project is the one it names (metadata ``project``, or a ``project_slug`` listed
-there), or the one its working folder belongs to.
+project is the one it names (metadata ``project``), or the one its working folder
+belongs to. Nothing else counts: not a label such as ``project_slug`` (Kompany
+puts "kompany" on every company's work), and never the text of the task.
 
 Closed by default: a session with no project gets the folder it was started in,
-and with no folder an empty one. Only the owner opens a computer further, on the
-computer itself (agent_policy.py: "everything you can open").
+and with no folder an empty one, and says that no project was chosen
+(no_project_note). Only the owner opens a computer further, on the computer
+itself (agent_policy.py: "everything you can open").
 
 Two rules keep this honest:
   - A session can only narrow, and blocked folders always win.
   - Nothing is guessed. A project this computer doesn't know is refused, never
-    opened wide.
+    opened wide, and so is a folder that belongs to two projects.
+
+Project names are the owner's: only a session the gateway marks as started by
+the owner (is_owner) is told them.
 
 The folders are settled when the session is created, by the relay, outside the
 session's reach: the file is hidden from every session that is in a project.
@@ -101,15 +106,17 @@ def _check(folders: List[str], policy: Dict[str, Any]) -> List[str]:
     return out
 
 
-def _project_of(folder: str, listed: Dict[str, List[str]]) -> Optional[str]:
-    """The project a folder belongs to: the closest one when they are nested."""
-    best, name = "", None
-    for k, folders in listed.items():
-        for f in folders:
-            r = _real(f)
-            if _inside(folder, r) and len(r) > len(best):
-                best, name = r, k
-    return name
+def is_owner(metadata: Dict[str, Any]) -> bool:
+    """May this session hear the names of the owner's projects? Only when the
+    gateway says the owner started it (``caller``, which it sets itself), and
+    never for a guest, a connected app or a customer of the owner's."""
+    limited = any(metadata.get(k) for k in ("pool_session", "guest", "connected_app", "external_user_id"))
+    return metadata.get("caller") == "owner" and metadata.get("access") != "none" and not limited
+
+
+def _projects_of(folder: str, listed: Dict[str, List[str]]) -> List[str]:
+    """Every project a folder belongs to."""
+    return sorted(k for k, folders in listed.items() if any(_inside(folder, _real(f)) for f in folders))
 
 
 def _empty_folder() -> str:
@@ -133,8 +140,9 @@ def resolve(metadata: Dict[str, Any], working_dir: Optional[str], shell: bool = 
     """(where to work, folders it may open). Closed unless something opens it:
 
       project named      that project's folders
-      folder named       the project it belongs to, or that one folder
-      neither            an empty folder of its own
+      folder named       the project it belongs to, or that one folder;
+                         refused when it belongs to more than one
+      neither            an empty folder of its own (see no_project_note)
       access "none"      an empty folder, whatever this computer's rules say
                          (the gateway sends it for apps given no project)
 
@@ -143,21 +151,27 @@ def resolve(metadata: Dict[str, Any], working_dir: Optional[str], shell: bool = 
     Raises PermissionError."""
     from . import agent_policy
     policy = agent_policy.load()
-    if metadata.get("access") == "none":
+    name = metadata.get("project")
+    # A connected app never opens a folder by its path, only a project by name.
+    if metadata.get("access") == "none" or (metadata.get("connected_app") and not name):
         d = _empty_folder()
         return d, [d]
-    name = metadata.get("project")
     listed = projects()
     if name and str(name) not in listed:
-        known = ", ".join(sorted(listed)) or "none yet"
-        raise PermissionError(f"This computer has no project called {name} (it has: {known}). Add it to {PROJECTS_FILE}.")
+        if is_owner(metadata):
+            known = ", ".join(sorted(listed)) or "none yet"
+            raise PermissionError(f"This computer has no project called {name} (it has: {known}). Add it to {PROJECTS_FILE}.")
+        raise PermissionError(f"This computer has no project called {name}.")
     want = _real(working_dir) if working_dir else ""
     if want and (not os.path.isdir(want) or _too_wide(want)):
         want = ""
-    # The folder says more than the label: Kompany labels every system's work
-    # "kompany", also when it runs in another project's folder.
-    label = str(metadata.get("project_slug") or "")
-    key = str(name or (_project_of(want, listed) if want else None) or (label if label in listed else ""))
+    key = str(name or "")
+    if want and not key:
+        found = _projects_of(want, listed)
+        if len(found) > 1:
+            which = f" ({', '.join(found)})" if is_owner(metadata) else ""
+            raise PermissionError(f"{working_dir} belongs to more than one project{which}. Start again with the project's name.")
+        key = found[0] if found else ""
     if key:
         folders = _check(listed[key], policy)
         if not folders:
@@ -418,6 +432,33 @@ def settings_folder(folders: List[str]) -> str:
     d = os.path.join(_settings_root(), key)
     os.makedirs(d, mode=0o700, exist_ok=True)
     return d
+
+
+def no_project_note(folders: Optional[List[str]], owner: bool = False) -> Optional[str]:
+    """What a session in an empty folder of its own says about it. The names
+    of the projects are for the owner only."""
+    from . import agent_policy
+    if not folders or len(folders) != 1 or os.path.dirname(folders[0]) != os.path.realpath(agent_policy.WORK_ROOT):
+        return None
+    note = ("No project was chosen for this session, or the folder it asked for can't be used on this computer, "
+            "so it works in an empty folder and can't open the owner's files. To pick a project, start a new session "
+            "with the project's name (for example: cerver run --project NAME \"...\").")
+    if owner:
+        try:
+            names = sorted(projects())
+        except PermissionError:
+            names = []
+        note += f" Projects on this computer: {', '.join(names)}." if names else f" This computer has no projects yet: list them in {PROJECTS_FILE}."
+    return note
+
+
+def agent_note(folders: Optional[List[str]], cwd: str, owner: bool = False) -> Optional[str]:
+    """What an agent is told about where it works, on every turn."""
+    none = no_project_note(folders, owner)
+    if none:
+        return (none + "\nSay this to the person in your first answer, in one or two short sentences, including how to pick a project"
+                " (leave it out only when they asked for an exact output format). Don't guess which project they meant.")
+    return folders_note(folders, cwd)
 
 
 def folders_note(folders: Optional[List[str]], cwd: str) -> Optional[str]:

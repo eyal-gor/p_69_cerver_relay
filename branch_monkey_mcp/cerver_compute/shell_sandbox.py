@@ -63,6 +63,7 @@ def create_shell_sandbox(metadata: Dict[str, Any], timeout_ms: Optional[int]) ->
         "guest": guest,
         "folders": folders,
         "project_folders": project,
+        "owner": project_scope.is_owner(metadata),
     }
     _SANDBOXES[sandbox_id] = record
     return {
@@ -178,12 +179,18 @@ async def run_in_shell_sandbox(
     finally:
         if step_folder:
             shutil.rmtree(step_folder, ignore_errors=True)
+    # Said on its own field, and next to the error when the command failed.
+    # Never in the output of one that worked: the next step reads that.
+    note = None if record.get("guest") or step_folder else project_scope.no_project_note(record.get("folders"), bool(record.get("owner")))
     record["runs"] += 1
     stdout = out.decode("utf-8", errors="replace")
     stderr = err.decode("utf-8", errors="replace")
     if timed_out:
         stderr = (stderr + f"\n[shell sandbox] killed after {timeout_seconds}s").strip()
+    if note and exit_code:
+        stderr = f"{stderr.rstrip()}\n[cerver] {note}".lstrip()
     return {
+        **({"note": note} if note else {}),
         "stdout": stdout[-200_000:],
         "stderr": stderr[-50_000:],
         "exit_code": exit_code,

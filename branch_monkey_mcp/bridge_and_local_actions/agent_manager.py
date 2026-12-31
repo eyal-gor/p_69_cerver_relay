@@ -86,6 +86,7 @@ class LocalAgent:
     pool_session: bool = False  # True = a pooled (borrowed-machine) session → run clean-room (no host env / vault, isolated HOME) with the harness pointed at the gateway proxy. See POOLS.md.
     tools_session: Optional[str] = None  # cerver session whose tools (Kompany's) the CLI gets through the tools bridge; set when cerver says the session has tools.
     folders: Optional[List[str]] = None  # The project this session is kept in (computer_runtime/project_scope.py). None = this computer's own rules.
+    owner: bool = False  # The gateway says the computer's owner started it: it may hear the names of their projects.
     agents_md: Optional[str] = None  # A saved agent's AGENTS.md — written into the session workspace before spawn so the harness reads it as project instructions.
     # Cron-style runs complete on exit; chat-style runs pause and wait for
     # follow-up input. Both can carry a callback (chat needs one to publish
@@ -240,6 +241,7 @@ class LocalAgentManager:
         pool_session: bool = False,
         agents_md: Optional[str] = None,
         folders: Optional[List[str]] = None,
+        owner: bool = False,
     ) -> dict:
         """Create and optionally start a new local AI agent.
 
@@ -369,6 +371,7 @@ class LocalAgentManager:
                 pool_session=pool_session,
                 agents_md=agents_md,
                 folders=self._with_work_dir(folders, work_dir),
+                owner=owner,
                 complete_on_exit=complete_on_exit,
             )
             self._agents[agent_id] = agent
@@ -409,6 +412,7 @@ class LocalAgentManager:
             pool_session=pool_session,
             agents_md=agents_md,
             folders=self._with_work_dir(folders, work_dir),
+            owner=owner,
             complete_on_exit=complete_on_exit,
         )
 
@@ -476,9 +480,10 @@ class LocalAgentManager:
     @staticmethod
     def _instructions(agent, system_prompt: Optional[str] = None) -> Optional[str]:
         """The system prompt for one turn: the caller's, the saved agent's, and
-        the folders a session kept in a project can open. Never for a guest."""
+        the folders a session kept in a project can open, or that no project was
+        chosen. Never for a guest."""
         from ..computer_runtime import project_scope
-        note = None if agent.pool_session else project_scope.folders_note(agent.folders, agent.work_dir)
+        note = None if agent.pool_session else project_scope.agent_note(agent.folders, agent.work_dir, agent.owner)
         return "\n\n".join(p for p in (system_prompt, getattr(agent, "agents_md", None), note) if p) or None
 
     @staticmethod
@@ -1265,7 +1270,10 @@ class LocalAgentManager:
         guest = bool(shell.get("guest")) or guest_fence.is_workspace(working_dir)
         folders = None if guest else (shell.get("project_folders") or project_scope.recall(cerver_session_id))
         if not guest and not folders:
-            working_dir, folders = project_scope.resolve({}, working_dir)
+            try:
+                working_dir, folders = project_scope.resolve({}, working_dir)
+            except PermissionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
         resolved_dir = working_dir or os.path.expanduser("~")
         agent = LocalAgent(
             id=agent_id,
@@ -1289,6 +1297,7 @@ class LocalAgentManager:
             pool_session=guest,
             extra_env=dict(shell["env"]) if guest and shell.get("env") else None,
             folders=self._with_work_dir(folders, resolved_dir),
+            owner=bool(shell.get("owner")),
         )
         self._agents[agent_id] = agent
         print(

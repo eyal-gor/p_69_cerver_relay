@@ -206,7 +206,7 @@ def test_closed_by_default_for_real(home):
     run = start()
     for f in ("app", "docs", "other"):
         assert "text of" not in run(f"cat {home}/{f}/f")
-    assert run("ls ~ 2>/dev/null; ls ~/Desktop 2>/dev/null") == ""
+    assert run("ls ~ 2>/dev/null; ls ~/Desktop 2>/dev/null; true") == ""
     assert "ok" in run("echo ok > mine && cat mine")
     assert "200" in run("curl -s -o /dev/null -w '%{http_code}' https://example.com")
 
@@ -223,7 +223,14 @@ def test_a_folder_brings_its_project(home):
     os.makedirs(home + "/app/src")
     assert project_scope.resolve({}, home + "/app/src") == (home + "/app/src", [home + "/app", home + "/docs"])
     assert project_scope.resolve({}, home + "/other") == (home + "/other", [home + "/other"])
-    assert project_scope.resolve({"project_slug": "shop"}, None)[1] == [home + "/app", home + "/docs"]
+
+
+def test_a_label_or_the_task_never_picks_a_project(home):
+    """Kompany puts one label on every company's work: following it would open Kompany's own folders to all of them."""
+    for md in ({"project_slug": "shop"}, {"source": "shop", "app_slug": "shop"},
+               {"task": "work on the shop project", "title": "shop", "bootstrap_prompt": f"cd {home}/app"}):
+        d, folders = project_scope.resolve(md, None)
+        assert folders == [d] and os.listdir(d) == [] and project_scope.no_project_note(folders)
 
 
 def test_the_folder_wins_over_the_label(home):
@@ -293,3 +300,138 @@ def test_language_toolchains_can_start(monkeypatch, home):
     os.makedirs(home + "/miniforge3/lib")
     monkeypatch.setattr(project_scope, "_real", lambda p: home if p == "~" else os.path.realpath(p))
     assert os.path.realpath(home + "/miniforge3") in project_scope._read_only("/usr/bin", False)
+
+
+# ---- sessions that name no project ----
+
+OWNER = {"caller": "owner"}
+LIMITED = [{}, {"connected_app": "a1"}, {"caller": "owner", "connected_app": "a1"}, {"caller": "owner", "pool_session": True},
+           {"caller": "owner", "external_user_id": "c1"}, {"caller": "owner", "access": "none"}, {"caller": "someone"}]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_folder_in_two_projects_is_not_guessed(home, nested):
+    os.makedirs(home + "/app/src")
+    second = home + "/app/src" if nested else home + "/app"
+    with open(project_scope.PROJECTS_FILE, "w") as f:
+        json.dump({"shop": [home + "/app"], "blog": [second], "third": [home + "/other"]}, f)
+    with pytest.raises(PermissionError) as e:
+        project_scope.resolve({}, home + "/app/src")
+    assert "more than one project" in str(e.value) and "blog" not in str(e.value) and "shop" not in str(e.value)
+    with pytest.raises(PermissionError) as e:
+        project_scope.resolve(OWNER, home + "/app/src")
+    assert "(blog, shop)" in str(e.value) and "third" not in str(e.value)
+    # Named, it is clear.
+    assert project_scope.resolve({"project": "blog"}, home + "/app/src") == (home + "/app/src", [second])
+    assert project_scope.resolve({"project": "shop"}, home + "/app/src") == (home + "/app/src", [home + "/app"])
+    if not nested:
+        return
+    # The part only one of them has stays that one's.
+    assert project_scope.resolve({}, home + "/app") == (home + "/app", [home + "/app"])
+
+
+def test_a_link_into_a_project_counts_as_its_folder(home):
+    os.symlink(home + "/docs", home + "/other/link")
+    assert project_scope.resolve({}, home + "/other/link") == (home + "/docs", [home + "/app", home + "/docs"])
+
+
+@pytest.mark.parametrize("md", LIMITED)
+def test_project_names_are_only_for_the_owner(home, md):
+    assert not project_scope.is_owner(md)
+    with pytest.raises(PermissionError) as e:
+        if md.get("access") == "none":
+            raise PermissionError("an empty folder, no names")
+        project_scope.resolve({**md, "project": "nope"}, None)
+    assert "shop" not in str(e.value)
+
+
+def test_the_owner_hears_the_names(home):
+    with pytest.raises(PermissionError, match="it has: shop"):
+        project_scope.resolve({**OWNER, "project": "nope"}, None)
+    _, folders = project_scope.resolve(OWNER, None)
+    assert "Projects on this computer: shop." in project_scope.no_project_note(folders, owner=True)
+    note = project_scope.no_project_note(folders)
+    assert "No project was chosen" in note and "--project NAME" in note and "shop" not in note
+    os.remove(project_scope.PROJECTS_FILE)
+    assert "no projects yet" in project_scope.no_project_note(folders, owner=True)
+
+
+def test_a_connected_app_never_opens_a_folder_by_its_path(home):
+    """The gateway strips the folder; the computer doesn't rely on it."""
+    for access in ("own_folder", "as_you"):
+        rules(home, agent_access=access)
+        d, folders = project_scope.resolve({"connected_app": "a1"}, home + "/app")
+        assert folders == [d] and os.listdir(d) == []
+    assert project_scope.resolve({"connected_app": "a1", "project": "shop"}, None)[1] == [home + "/app", home + "/docs"]
+
+
+@fenced
+def test_a_command_says_no_project_was_chosen_without_touching_its_output(home):
+    sid = start(**OWNER).id
+    ok = asyncio.run(shell_sandbox.run_in_shell_sandbox(sid, "echo hi", 20))
+    assert (ok["stdout"], ok["stderr"]) == ("hi\n", "") and "shop" in ok["note"]
+    bad = asyncio.run(shell_sandbox.run_in_shell_sandbox(sid, "node scripts/x.mjs >/dev/null 2>&1; echo oops >&2; exit 3", 20))
+    assert bad["exit_code"] == 3 and bad["stderr"].startswith("oops\n[cerver] No project was chosen")
+    sid = start().id
+    assert "shop" not in asyncio.run(shell_sandbox.run_in_shell_sandbox(sid, "exit 1", 20))["stderr"]
+    # In a project, or for a guest, there is nothing to say.
+    for md in ({**OWNER, "project": "shop"}, {"pool_session": True}, {"working_dir": home + "/other"}):
+        sid = start(**md).id
+        r = asyncio.run(shell_sandbox.run_in_shell_sandbox(sid, "exit 1", 20))
+        assert "note" not in r and "project" not in r["stderr"], md
+        shell_sandbox.delete_shell_sandbox(sid)
+
+
+def test_an_agent_with_no_project_is_told_to_say_so(home):
+    m = LocalAgentManager()
+    for md, names in ((OWNER, True), ({}, False), ({"connected_app": "a1", "access": "none", "caller": "owner"}, False)):
+        run = start(**md)
+        m.recover_agent(agent_id=run.id, cli_session_id=None, cli_tool="claude", working_dir=None, cerver_session_id="n")
+        said = m._instructions(m._agents[run.id], "Hello.")
+        assert said.startswith("Hello.") and "No project was chosen" in said and "first answer" in said
+        assert ("shop" in said) is names
+    # Named: only its folders.
+    run = start(project="shop", **OWNER)
+    m.recover_agent(agent_id=run.id, cli_session_id=None, cli_tool="claude", working_dir=None, cerver_session_id="p")
+    assert "No project" not in m._instructions(m._agents[run.id])
+
+
+def test_an_agent_started_by_the_gateway_gets_the_same(home):
+    from branch_monkey_mcp.cerver_compute import provider
+    got = {}
+
+    class Manager:
+        async def create(self, **kw):
+            got.update(kw)
+            return {"id": "x"}
+
+        def get(self, _):
+            return {"work_dir": "x"}
+    asyncio.run(provider.create_provider_session(Manager(), {**OWNER, "project_slug": "shop"}, "claude"))
+    assert os.listdir(got["folders"][0]) == [] and got["owner"] is True
+    asyncio.run(provider.create_provider_session(Manager(), {"working_dir": home + "/docs"}, "claude"))
+    assert got["working_dir"] == home + "/docs" and got["folders"] == [home + "/app", home + "/docs"] and got["owner"] is False
+
+
+def test_a_task_with_no_folder_does_not_get_the_relays_own(home, monkeypatch):
+    """The folder the relay runs in may be a project: that says nothing about the task."""
+    from branch_monkey_mcp.bridge_and_local_actions.routes import agents
+    got = []
+
+    async def create(**kw):
+        got.append(kw)
+        return {"id": "x", "work_dir": "/empty"}
+    monkeypatch.setattr(agents.agent_manager, "create", create)
+    monkeypatch.chdir(home + "/app")
+    r = asyncio.run(agents.execute_task(agents.TaskExecuteRequest(task_id="t", task_number=1, title="shop")))
+    asyncio.run(agents.run_agent(agents.RunAgentRequest(agent_name="a", system_prompt="", instructions="shop")))
+    assert [g["working_dir"] for g in got] == [None, None] and r["working_dir"] == "/empty"
+
+
+def test_a_lost_session_in_two_projects_is_an_answer_not_a_crash(home):
+    from fastapi import HTTPException
+    with open(project_scope.PROJECTS_FILE, "w") as f:
+        json.dump({"shop": [home + "/app"], "blog": [home + "/app"]}, f)
+    with pytest.raises(HTTPException) as e:
+        LocalAgentManager().recover_agent(agent_id="z", cli_session_id="cli", cli_tool="claude", working_dir=home + "/app", cerver_session_id="gone")
+    assert e.value.status_code == 409 and "more than one project" in e.value.detail
