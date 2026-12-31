@@ -85,6 +85,18 @@ def test_ordinary_work_still_works(home):
     assert "one" in tree("git log --oneline")
 
 
+@fenced
+def test_a_tool_installed_in_the_home_folder_works(home, monkeypatch):
+    """npm under ~/.nvm: node looks up every folder on the way to the script."""
+    os.makedirs(home + "/tools/v1/bin")
+    with open(home + "/tools/v1/bin/say", "w") as f:
+        f.write("#!/bin/sh\nstat " + home + "/tools >/dev/null && echo works\nls " + home + "\n")
+    os.chmod(home + "/tools/v1/bin/say", 0o755)
+    monkeypatch.setattr(shell_sandbox, "_guest_path", lambda: home + "/tools/v1/bin:/usr/bin:/bin")
+    out = start(project="shop")("say")
+    assert "works" in out and "other" not in out
+
+
 def test_a_git_file_edited_to_point_elsewhere_opens_nothing(home):
     os.makedirs(home + "/other/.git/worktrees/x")
     with open(home + "/other/.git/worktrees/x/gitdir", "w") as f:

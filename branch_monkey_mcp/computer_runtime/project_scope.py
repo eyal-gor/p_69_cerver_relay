@@ -217,7 +217,7 @@ def seatbelt_profile(cwd: str, folders: List[str], path_value: str, agent: bool,
         ]
         # A path is only reachable when the folders above it can be looked up.
         above = set()
-        for f in _open_folders(folders) + [cwd]:
+        for f in _open_folders(folders) + [cwd] + _read_only(path_value, agent):
             while _inside(f, home) and f != home:
                 f = os.path.dirname(f)
                 above.add(f)
