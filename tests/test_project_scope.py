@@ -118,20 +118,48 @@ def test_a_git_file_edited_to_point_elsewhere_opens_nothing(home):
     assert project_scope.git_dir(home + "/app") is None
 
 
-def test_unknown_or_too_wide_is_refused(home):
-    for bad in ({"project": "nope"}, {"project": "shop", "working_dir": home + "/other"},
-                {"access": "own_folder"}, {"access": "own_folder", "working_dir": "~"},
-                {"access": "own_folder", "working_dir": "/"}):
+def test_unknown_or_blocked_is_refused(home):
+    for bad in ({"project": "nope"}, {"project": "shop", "working_dir": home + "/other"}):
         with pytest.raises(PermissionError):
             project_scope.resolve(bad, bad.get("working_dir"))
-    rules(home, blocked_folders=[home + "/docs"])
+    rules(home, agent_access="own_folder", blocked_folders=[home + "/docs"])
     with pytest.raises(PermissionError):
         project_scope.resolve({"project": "shop"}, None)
 
 
-def test_a_session_that_names_no_project_is_unchanged(home):
-    assert project_scope.resolve({"project_slug": "default"}, "/tmp", shell=True) == ("/tmp", None)
+@pytest.mark.parametrize("asked", [None, "~", "/", "/Users", "/no/such/folder"])
+def test_no_project_and_no_folder_is_an_empty_folder(home, asked):
+    for shell in (True, False):
+        d, folders = project_scope.resolve({"project_slug": "default"}, asked, shell=shell)
+        assert folders == [d] and os.listdir(d) == [] and os.path.dirname(d) == os.path.realpath(home + "/work")
+
+
+@fenced
+def test_closed_by_default_for_real(home):
+    run = start()
+    for f in ("app", "docs", "other"):
+        assert "text of" not in run(f"cat {home}/{f}/f")
+    assert "Desktop" not in run("ls ~ ~/Desktop ~/Documents ~/Code")
+    assert "ok" in run("echo ok > mine && cat mine")
+    assert "200" in run("curl -s -o /dev/null -w '%{http_code}' https://example.com")
+
+
+def test_a_folder_brings_its_project(home):
+    os.makedirs(home + "/app/src")
+    assert project_scope.resolve({}, home + "/app/src") == (home + "/app/src", [home + "/app", home + "/docs"])
+    assert project_scope.resolve({}, home + "/other") == (home + "/other", [home + "/other"])
     assert project_scope.resolve({"project_slug": "shop"}, None)[1] == [home + "/app", home + "/docs"]
+
+
+def test_only_the_owner_opens_a_computer(home):
+    rules(home, agent_access="as_you")
+    assert project_scope.resolve({}, "/tmp", shell=True) == ("/tmp", None)
+    # …and not for an app that was given no project.
+    d, folders = project_scope.resolve({"access": "none", "project_slug": "shop", "working_dir": home}, home)
+    assert folders == [d] and os.listdir(d) == []
+    with open(home + "/rules.json", "w") as f:
+        f.write("{broken")
+    assert project_scope.resolve({}, None)[1] is not None
 
 
 @fenced
@@ -141,8 +169,8 @@ def test_rules_for_the_whole_computer_hold_for_commands(home):
     assert "text of docs" in run(f"cat {home}/docs/f")
     assert "text of" not in run(f"cat {home}/other/f")
     rules(home, agent_access="own_folder", blocked_folders=[])
-    run = start(working_dir=home + "/app")
-    assert "text of app" in run("cat f") and "text of" not in run(f"cat {home}/docs/f")
+    run = start(working_dir=home + "/other")
+    assert "text of other" in run("cat f") and "text of" not in run(f"cat {home}/docs/f")
 
 
 def test_an_agent_that_takes_a_session_over_keeps_its_limits(home):
@@ -151,6 +179,8 @@ def test_an_agent_that_takes_a_session_over_keeps_its_limits(home):
     m.recover_agent(agent_id=run.id, cli_session_id=None, cli_tool="claude", working_dir=None, cerver_session_id="s1")
     assert m._agents[run.id].folders == [home + "/app", home + "/docs"]
     m.recover_agent(agent_id="later", cli_session_id="cli", cli_tool="claude", working_dir=home + "/app", cerver_session_id="s1")      # after a restart
+    m.recover_agent(agent_id="lost", cli_session_id="cli", cli_tool="claude", working_dir=None, cerver_session_id="unknown")
+    assert os.listdir(m._agents["lost"].folders[0]) == []
     assert m._agents["later"].folders == [home + "/app", home + "/docs"]
 
 

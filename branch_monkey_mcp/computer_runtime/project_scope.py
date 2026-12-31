@@ -5,14 +5,17 @@ A project is a name and its folders, listed by the owner on the computer in
 
     {"noknok": ["~/Code/noknok", "~/Documents/noknok"]}
 
-A session that says which project it is for (metadata ``project``, or a
-``project_slug`` listed there) sees those folders and nothing else of the
-owner's: not other projects, not ~/.ssh, not the keys in the relay's own
-environment. A session can also ask for one folder (``access: "own_folder"``).
+A session sees its project's folders and nothing else of the owner's: not
+other projects, not ~/.ssh, not the keys in the relay's own environment. The
+project is the one it names (metadata ``project``, or a ``project_slug`` listed
+there), or the one its working folder belongs to.
+
+Closed by default: a session with no project gets the folder it was started in,
+and with no folder an empty one. Only the owner opens a computer further, on the
+computer itself (agent_policy.py: "everything you can open").
 
 Two rules keep this honest:
-  - A session can only narrow. A computer kept in own_folder mode
-    (agent_policy.py) stays that way, and blocked folders always win.
+  - A session can only narrow, and blocked folders always win.
   - Nothing is guessed. A project this computer doesn't know is refused, never
     opened wide.
 
@@ -32,6 +35,7 @@ import platform
 import shutil
 import sys
 import tempfile
+import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import guest_fence
@@ -92,40 +96,80 @@ def _check(folders: List[str], policy: Dict[str, Any]) -> List[str]:
     return out
 
 
+def _project_of(folder: str, listed: Dict[str, List[str]]) -> Optional[str]:
+    """The project a folder belongs to: the closest one when they are nested."""
+    best, name = "", None
+    for k, folders in listed.items():
+        for f in folders:
+            r = _real(f)
+            if _inside(folder, r) and len(r) > len(best):
+                best, name = r, k
+    return name
+
+
+def _empty_folder() -> str:
+    from . import agent_policy
+    d = os.path.join(agent_policy.WORK_ROOT, uuid.uuid4().hex[:12])
+    os.makedirs(d, mode=0o700)
+    return os.path.realpath(d)
+
+
+def drop_empty_folder(folder: Optional[str]) -> None:
+    """A folder made for a session that left nothing in it goes with it."""
+    from . import agent_policy
+    if folder and os.path.dirname(folder) == os.path.realpath(agent_policy.WORK_ROOT):
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+
+
 def resolve(metadata: Dict[str, Any], working_dir: Optional[str], shell: bool = False) -> Tuple[Optional[str], Optional[List[str]]]:
-    """(where to work, folders it may open). Folders None = no project limit;
-    then this computer's own rules decide. Raises PermissionError."""
+    """(where to work, folders it may open). Closed unless something opens it:
+
+      project named      that project's folders
+      folder named       the project it belongs to, or that one folder
+      neither            an empty folder of its own
+      access "none"      an empty folder, whatever this computer's rules say
+                         (the gateway sends it for apps given no project)
+
+    Folders None = no limit from here. Only a computer whose owner chose
+    "everything you can open" (agent_access as_you) gives that.
+    Raises PermissionError."""
     from . import agent_policy
     policy = agent_policy.load()
+    if metadata.get("access") == "none":
+        d = _empty_folder()
+        return d, [d]
     name = metadata.get("project")
-    slug = metadata.get("project_slug")
-    listed = projects() if (name or slug) else {}
+    listed = projects()
     if name and str(name) not in listed:
         known = ", ".join(sorted(listed)) or "none yet"
         raise PermissionError(f"This computer has no project called {name} (it has: {known}). Add it to {PROJECTS_FILE}.")
-    key = str(name or slug or "")
-    if key in listed:
+    want = _real(working_dir) if working_dir else ""
+    if want and (not os.path.isdir(want) or _too_wide(want)):
+        want = ""
+    key = str(name or metadata.get("project_slug") or "")
+    if not name and key not in listed:
+        key = (_project_of(want, listed) if want else None) or ""
+    if key:
         folders = _check(listed[key], policy)
         if not folders:
             raise PermissionError(f"The project {key} has no folders on this computer.")
-        want = _real(working_dir) if working_dir else ""
-        if want and os.path.isdir(want) and not any(_inside(want, f) for f in folders):
+        if want and not any(_inside(want, f) for f in folders):
             if name:
                 raise PermissionError(f"{working_dir} is not part of the project {key}.")
             want = ""
-        return (want if want and os.path.isdir(want) else folders[0]), folders
-    if metadata.get("access") == "own_folder":
-        if not working_dir:
-            raise PermissionError("Say which folder this session should be kept in.")
-        folders = _check([working_dir], policy)
-        return folders[0], folders
-    if shell and agent_policy.active(policy):
-        # Rules set for this computer hold for plain commands too, not only agents.
-        if policy["agent_access"] == "as_you":
-            return working_dir, []
-        d = agent_policy.work_folder(working_dir or os.path.expanduser("~"), policy)
-        return d, _check([d], policy) + [_real(a) for a in policy.get("allowed_folders", [])]
-    return working_dir, None
+        return want or folders[0], folders
+    if policy["agent_access"] == "as_you" and metadata.get("access") != "own_folder":
+        # Blocked folders hold for plain commands too, not only for agents.
+        return working_dir, ([] if shell and agent_policy.active(policy) else None)
+    if not want and policy.get("start_folder"):
+        want = _real(str(policy["start_folder"]))
+        want = "" if _too_wide(want) else want
+    d = _check([want], policy)[0] if want else _empty_folder()
+    extra = [r for r in map(_real, policy.get("allowed_folders", [])) if os.path.isdir(r)]
+    return d, [d, *(r for r in extra if r != d)]
 
 
 # ---- a session keeps its project across a relay restart ---------------------
@@ -211,7 +255,8 @@ def seatbelt_profile(cwd: str, folders: List[str], path_value: str, agent: bool,
     if folders:
         lines += [
             '(deny file-read* file-write* network-outbound (subpath "/Users") (subpath "/Volumes"))',
-            f'(allow file-read* (literal "/Users") (literal {q(home)}))',
+            # Looked up on the way to a folder, never listed.
+            f'(allow file-read-metadata (literal "/Users") (literal {q(home)}))',
             # Programs other sessions run, and other sessions' leftovers.
             '(deny file-write* (subpath "/opt") (subpath "/usr/local") (subpath "/Applications") (subpath "/Library"))',
             f"(deny file-read* file-write* network-outbound (subpath {q(guest_fence._pool_dir())}) (subpath {q(_settings_root())}) (subpath {q(_sockets_root())}))",

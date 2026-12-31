@@ -283,6 +283,13 @@ class LocalAgentManager:
             working_dir = guest_fence.new_workspace(f"agent-{agent_id}")
             branch = None
             skip_branch = True
+        elif folders is None:
+            # Started from this computer's own pages or by Kompany: same rules.
+            from ..computer_runtime import project_scope
+            try:
+                working_dir, folders = project_scope.resolve({}, working_dir)
+            except PermissionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
         repo_dir = working_dir or get_default_working_dir()
         work_dir = repo_dir
         target_branch = branch  # Explicit branch from caller (e.g. 'staging')
@@ -1253,6 +1260,8 @@ class LocalAgentManager:
         # session kept in a project stays in it, also after a relay restart.
         guest = bool(shell.get("guest")) or guest_fence.is_workspace(working_dir)
         folders = None if guest else (shell.get("project_folders") or project_scope.recall(cerver_session_id))
+        if not guest and not folders:
+            working_dir, folders = project_scope.resolve({}, working_dir)
         resolved_dir = working_dir or os.path.expanduser("~")
         agent = LocalAgent(
             id=agent_id,
@@ -2088,6 +2097,7 @@ class LocalAgentManager:
             from ..computer_runtime import guest_tools, project_scope
             guest_tools.close(self._sockets(agent))
             project_scope.close_socket_folder(agent.id)
+            project_scope.drop_empty_folder(agent.work_dir)
 
         # A guest's workspace goes with its session (only ever a cerver-pool dir).
         if getattr(agent, "pool_session", False) and agent.work_dir and "/cerver-pool/" in agent.work_dir:

@@ -7,7 +7,8 @@ The owner sets it in the Cerver app (Security page); it lives in
   {"agent_access": "as_you" | "own_folder",
    "blocked_folders": ["~/Documents/Taxes", "~/.ssh"]}
 
-  as_you      today's behaviour: the agent works as you, everywhere you can.
+  as_you      the agent works as you, everywhere you can. Only when the owner
+              chose it: with no rules saved, a computer is own_folder.
   own_folder  the agent sees only the folder it was started in (plus its own
               settings and tools); the rest of your home folder is hidden.
   vm          the agent runs in a fresh Linux VM (Apple's container tool,
@@ -57,9 +58,9 @@ _AGENT_HOME_ITEMS = (".claude", ".claude.json", ".codex", ".config/claude", ".co
 
 def load() -> Dict[str, object]:
     """The saved policy, with defaults. A broken file means the strict reading
-    of what is there is impossible, so it falls back to as_you with no blocked
-    folders, and says so in ``problem``."""
-    out: Dict[str, object] = {"agent_access": "as_you", "blocked_folders": [], "allowed_folders": [], "ask_folders": []}
+    of what is there is impossible, so it falls back to own_folder, and says so
+    in ``problem``."""
+    out: Dict[str, object] = {"agent_access": "own_folder", "blocked_folders": [], "allowed_folders": [], "ask_folders": []}
     path = RULES_FILE if os.path.exists(RULES_FILE) else POLICY_FILE
     if not os.path.exists(path):
         return out

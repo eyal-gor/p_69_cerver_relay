@@ -45,8 +45,8 @@ def create_shell_sandbox(metadata: Dict[str, Any], timeout_ms: Optional[int]) ->
         asked = metadata.get("working_dir") or metadata.get("cwd")
         working_dir, folders = project_scope.resolve(metadata, str(asked) if asked else None, shell=True)
         # An agent may take this session over (recover_agent): it stays in the
-        # same project. Rules set for the whole computer reach it on their own.
-        project = project_scope.resolve(metadata, str(asked) if asked else None)[1]
+        # same folders. On an open computer (None) its rules reach the agent.
+        project = folders or None
         project_scope.remember(metadata.get("cerver_session_id"), project)
         working_dir = working_dir or os.getcwd()
         if not os.path.isdir(working_dir):
@@ -95,6 +95,8 @@ def delete_shell_sandbox(sandbox_id: str) -> bool:
         # A guest's workspace goes with its session.
         import shutil
         shutil.rmtree(record["working_dir"], ignore_errors=True)
+    elif record:
+        project_scope.drop_empty_folder(record["working_dir"])
     return record is not None
 
 
