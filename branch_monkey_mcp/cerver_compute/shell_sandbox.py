@@ -17,11 +17,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import time
 import uuid
 from typing import Any, Dict, Optional
 
-from ..computer_runtime import guest_fence
+from ..computer_runtime import guest_fence, project_scope
 
 _SANDBOXES: Dict[str, Dict[str, Any]] = {}
 
@@ -35,13 +36,20 @@ def create_shell_sandbox(metadata: Dict[str, Any], timeout_ms: Optional[int]) ->
     """
     sandbox_id = f"shell_{uuid.uuid4().hex[:12]}"
     guest = bool(metadata.get("pool_session"))
+    folders = project = None
     if guest:
         ok, why = guest_fence.fence_status()
         if not ok:
             raise PermissionError(f"This machine can't run other people's sessions safely: {why}.")
         working_dir = guest_fence.new_workspace(sandbox_id)
     else:
-        working_dir = str(metadata.get("working_dir") or metadata.get("cwd") or os.getcwd())
+        asked = metadata.get("working_dir") or metadata.get("cwd")
+        working_dir, folders = project_scope.resolve(metadata, str(asked) if asked else None, shell=True)
+        # An agent may take this session over (recover_agent): it stays in the
+        # same folders. On an open computer (None) its rules reach the agent.
+        project = folders or None
+        project_scope.remember(metadata.get("cerver_session_id"), project)
+        working_dir = working_dir or os.getcwd()
         if not os.path.isdir(working_dir):
             working_dir = os.getcwd()
     env = metadata.get("env") if isinstance(metadata.get("env"), dict) else {}
@@ -53,6 +61,8 @@ def create_shell_sandbox(metadata: Dict[str, Any], timeout_ms: Optional[int]) ->
         "timeout_ms": timeout_ms,
         "runs": 0,
         "guest": guest,
+        "folders": folders,
+        "project_folders": project,
     }
     _SANDBOXES[sandbox_id] = record
     return {
@@ -62,7 +72,7 @@ def create_shell_sandbox(metadata: Dict[str, Any], timeout_ms: Optional[int]) ->
         "engine": "shell",
         "status": "ready",
         "created_at": record["created_at"],
-        "metadata": {**metadata, "cwd": working_dir},
+        "metadata": {**metadata, "cwd": working_dir, **({"folders": folders} if folders else {})},
         "capabilities": ["shell", "local-computer"],
     }
 
@@ -84,8 +94,9 @@ def delete_shell_sandbox(sandbox_id: str) -> bool:
     record = _SANDBOXES.pop(sandbox_id, None)
     if record and record.get("guest"):
         # A guest's workspace goes with its session.
-        import shutil
         shutil.rmtree(record["working_dir"], ignore_errors=True)
+    elif record:
+        project_scope.drop_empty_folder(record["working_dir"])
     return record is not None
 
 
@@ -99,6 +110,7 @@ async def run_in_shell_sandbox(
     record = _SANDBOXES[sandbox_id]
     extra = {**record["env"], **({str(k): str(v) for k, v in (envs or {}).items()})}
     started = time.time()
+    step_folder = None
     if record.get("guest"):
         # Someone else's command: no inherited env, fenced to its workspace.
         path_value = _guest_path()
@@ -106,6 +118,39 @@ async def run_in_shell_sandbox(
         argv = guest_fence.wrap(["/bin/sh", "-c", command], record["working_dir"], path_value)
         proc = await asyncio.create_subprocess_exec(
             *argv,
+            cwd=record["working_dir"],
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    elif record.get("folders") and project_scope.is_model_step(command):
+        # One question to the owner's Claude: it may sign in, but starts in an
+        # empty folder and takes nothing from the session. A project's settings
+        # or a session's variables could send the sign-in somewhere else.
+        path_value = _guest_path()
+        cwd = project_scope._empty_folder()
+        env = project_scope.scoped_env({**os.environ, "PATH": path_value}, {}, [cwd], agent=True)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *project_scope.wrap(["/bin/sh", "-c", command], cwd, [cwd], path_value, agent=True),
+                cwd=cwd,
+                env=env,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except BaseException:
+            shutil.rmtree(cwd, ignore_errors=True)
+            raise
+        step_folder = cwd
+    elif record.get("folders") is not None:
+        # Kept in its project (project_scope.py).
+        path_value = _guest_path()
+        env = {**os.environ, "PATH": path_value}
+        env = project_scope.scoped_env(env, extra, record["folders"]) if record["folders"] else {**env, **extra}
+        proc = await asyncio.create_subprocess_exec(
+            *project_scope.wrap(["/bin/sh", "-c", command], record["working_dir"], record["folders"], path_value),
             cwd=record["working_dir"],
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
@@ -130,6 +175,9 @@ async def run_in_shell_sandbox(
         out, err = await proc.communicate()
         exit_code = 124
         timed_out = True
+    finally:
+        if step_folder:
+            shutil.rmtree(step_folder, ignore_errors=True)
     record["runs"] += 1
     stdout = out.decode("utf-8", errors="replace")
     stderr = err.decode("utf-8", errors="replace")

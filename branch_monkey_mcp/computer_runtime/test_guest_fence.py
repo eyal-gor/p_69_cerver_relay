@@ -25,6 +25,8 @@ for pkg in ("branch_monkey_mcp", "branch_monkey_mcp.computer_runtime", "branch_m
     sys.modules[pkg] = types.ModuleType(pkg); sys.modules[pkg].__path__ = []
 fence = load("branch_monkey_mcp.computer_runtime.guest_fence", os.path.join(HERE, "guest_fence.py"))
 sys.modules["branch_monkey_mcp.computer_runtime"].guest_fence = fence
+for mod in ("agent_policy", "project_scope"):
+    setattr(sys.modules["branch_monkey_mcp.computer_runtime"], mod, load(f"branch_monkey_mcp.computer_runtime.{mod}", os.path.join(HERE, f"{mod}.py")))
 shell = load("branch_monkey_mcp.cerver_compute.shell_sandbox", os.path.join(HERE, "..", "cerver_compute", "shell_sandbox.py"))
 
 ok, how = fence.fence_status()
@@ -73,6 +75,9 @@ async def main():
     shell.delete_shell_sandbox(g["sandbox_id"])
     check(not os.path.exists(ws), "guest workspace removed with the session")
 
+    # On a computer its owner opened ("everything you can open").
+    policy = sys.modules["branch_monkey_mcp.computer_runtime.agent_policy"]
+    policy.load = lambda: {"agent_access": "as_you", "blocked_folders": [], "allowed_folders": [], "ask_folders": []}
     o = shell.create_shell_sandbox({"working_dir": home}, None)
     code, out = await run(o, f"cat {secret_path} && echo $OWNER_ONLY_TOKEN")
     check(code == 0 and "owner-secret-value" in out and "owner-token-value" in out, "owner's own session unchanged")

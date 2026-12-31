@@ -246,6 +246,8 @@ def spawn_cli_subprocess(
     cwd: str,
     extra_env: Optional[dict] = None,
     pool_session: bool = False,
+    folders: Optional[list] = None,
+    sockets: str = "",
 ) -> subprocess.Popen:
     """Spawn a CLI subprocess for the given command.
 
@@ -293,6 +295,14 @@ def spawn_cli_subprocess(
         # only reach its own workspace (cwd), never the owner's files.
         from . import guest_fence
         args = guest_fence.wrap(args, cwd, env.get("PATH", ""))
+    elif folders:
+        # Your agent, kept in one project (project_scope.py).
+        from . import agent_policy, project_scope
+        if agent_policy.load()["agent_access"] == "vm":
+            args = agent_policy.wrap(args, cwd, env.get("PATH", ""), env=env)
+        else:
+            env = project_scope.scoped_env(env, {**(cli_cmd.env_inject or {}), **(extra_env or {})}, folders, agent=True)
+            args = project_scope.wrap(args, cwd, folders, env.get("PATH", ""), agent=True, sockets=sockets)
     else:
         # Your own agent: this computer's security rules (agent_policy.py),
         # set on the Security page of the Cerver app. No rules, no change.

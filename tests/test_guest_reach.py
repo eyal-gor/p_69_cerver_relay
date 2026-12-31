@@ -15,7 +15,7 @@ import uvicorn
 from branch_monkey_mcp import session_tools, tools_bridge
 from branch_monkey_mcp.bridge_and_local_actions.app import app
 from branch_monkey_mcp.cerver_compute import shell_sandbox
-from branch_monkey_mcp.computer_runtime import guest_fence, guest_tools
+from branch_monkey_mcp.computer_runtime import agent_policy, guest_fence, guest_tools
 
 mac = pytest.mark.skipif(platform.system() != "Darwin", reason="macOS fence")
 fenced = pytest.mark.skipif(not guest_fence.fence_status()[0], reason="no guest fence here")
@@ -41,10 +41,14 @@ def guest():
 
 
 @fenced
-def test_guest_cannot_use_the_local_server(relay, guest):
+def test_guest_cannot_use_the_local_server(relay, guest, monkeypatch, tmp_path):
     for host in ("127.0.0.1", "localhost", "0.0.0.0"):
         out = guest(f"curl -s -m 5 http://{host}:{relay}/api/cerver/provider")
         assert "capabilities" not in out["stdout"], host
+    # The owner's own session can, on a computer the owner opened.
+    (tmp_path / "rules").write_text('{"agent_access": "as_you"}')
+    monkeypatch.setattr(agent_policy, "RULES_FILE", str(tmp_path / "none"))
+    monkeypatch.setattr(agent_policy, "POLICY_FILE", str(tmp_path / "rules"))
     sid = shell_sandbox.create_shell_sandbox({}, None)["sandbox_id"]
     mine = asyncio.run(shell_sandbox.run_in_shell_sandbox(sid, f"curl -s -m 5 http://127.0.0.1:{relay}/health", 30))
     assert mine["exit_code"] == 0 and mine["stdout"]

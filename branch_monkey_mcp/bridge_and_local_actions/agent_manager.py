@@ -85,6 +85,7 @@ class LocalAgent:
     extra_env: Optional[Dict[str, str]] = None  # Project-scoped env vars (e.g. BUFFER_API_KEY) passed by kompany/cerver and inherited by the spawned CLI process.
     pool_session: bool = False  # True = a pooled (borrowed-machine) session → run clean-room (no host env / vault, isolated HOME) with the harness pointed at the gateway proxy. See POOLS.md.
     tools_session: Optional[str] = None  # cerver session whose tools (Kompany's) the CLI gets through the tools bridge; set when cerver says the session has tools.
+    folders: Optional[List[str]] = None  # The project this session is kept in (computer_runtime/project_scope.py). None = this computer's own rules.
     agents_md: Optional[str] = None  # A saved agent's AGENTS.md — written into the session workspace before spawn so the harness reads it as project instructions.
     # Cron-style runs complete on exit; chat-style runs pause and wait for
     # follow-up input. Both can carry a callback (chat needs one to publish
@@ -238,6 +239,7 @@ class LocalAgentManager:
         complete_on_exit: bool = False,
         pool_session: bool = False,
         agents_md: Optional[str] = None,
+        folders: Optional[List[str]] = None,
     ) -> dict:
         """Create and optionally start a new local AI agent.
 
@@ -281,6 +283,13 @@ class LocalAgentManager:
             working_dir = guest_fence.new_workspace(f"agent-{agent_id}")
             branch = None
             skip_branch = True
+        elif folders is None:
+            # Started from this computer's own pages or by Kompany: same rules.
+            from ..computer_runtime import project_scope
+            try:
+                working_dir, folders = project_scope.resolve({}, working_dir)
+            except PermissionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc))
         repo_dir = working_dir or get_default_working_dir()
         work_dir = repo_dir
         target_branch = branch  # Explicit branch from caller (e.g. 'staging')
@@ -359,6 +368,7 @@ class LocalAgentManager:
                 extra_env=extra_env,
                 pool_session=pool_session,
                 agents_md=agents_md,
+                folders=self._with_work_dir(folders, work_dir),
                 complete_on_exit=complete_on_exit,
             )
             self._agents[agent_id] = agent
@@ -398,6 +408,7 @@ class LocalAgentManager:
             extra_env=extra_env,
             pool_session=pool_session,
             agents_md=agents_md,
+            folders=self._with_work_dir(folders, work_dir),
             complete_on_exit=complete_on_exit,
         )
 
@@ -454,6 +465,21 @@ class LocalAgentManager:
             worktree_path=worktree_path,
         )
 
+    @staticmethod
+    def _with_work_dir(folders, work_dir):
+        """The project's folders plus the worktree the relay made for the task."""
+        if not folders:
+            return folders
+        real = os.path.realpath(work_dir)
+        return folders if any(real == f or real.startswith(f + "/") for f in folders) else [*folders, real]
+
+    @staticmethod
+    def _sockets(agent) -> str:
+        if not agent.folders or agent.pool_session:
+            return ""
+        from ..computer_runtime import project_scope
+        return project_scope.socket_folder(agent.id)
+
     def _add_session_tools(self, agent: LocalAgent, cli_cmd):
         """Give the CLI the session's tools when cerver said it has some."""
         if not getattr(agent, "tools_session", None):
@@ -466,6 +492,12 @@ class LocalAgentManager:
         except Exception:
             port = 18081
         socket = ""
+        if agent.folders and not agent.pool_session:
+            # Kept in its project, it can't reach the local server either.
+            from ..computer_runtime import guest_tools
+            where = self._sockets(agent)
+            socket = guest_tools.path_for(where)
+            asyncio.get_running_loop().create_task(guest_tools.serve(where, agent.tools_session))
         if agent.pool_session:
             # A guest can't reach the local server; it gets a socket of its own.
             from ..computer_runtime import guest_tools
@@ -496,7 +528,7 @@ class LocalAgentManager:
         )
         cli_cmd = self._add_session_tools(agent, cli_cmd)
         try:
-            process = spawn_cli_subprocess(cli_cmd, agent.work_dir, extra_env=agent.extra_env, pool_session=agent.pool_session)
+            process = spawn_cli_subprocess(cli_cmd, agent.work_dir, extra_env=agent.extra_env, pool_session=agent.pool_session, folders=agent.folders, sockets=self._sockets(agent))
         except PermissionError as e:
             # This computer's security rules (Security page) stopped the start.
             # Say so as the answer, instead of a silent wait until timeout.
@@ -1220,13 +1252,16 @@ class LocalAgentManager:
         # the first turn would have done anyway. Before this, the message was
         # answered 404, cerver swallowed it, and the chat waited forever.
         from ..cerver_compute.shell_sandbox import get_shell_sandbox
-        from ..computer_runtime import guest_fence
+        from ..computer_runtime import guest_fence, project_scope
         shell = get_shell_sandbox(agent_id) or {}
         if not working_dir or shell.get("guest"):
             working_dir = shell.get("working_dir")
-        # Someone else's session stays a guest when an agent takes it over,
-        # also after a relay restart (then only its workspace path tells).
+        # The limits come along: someone else's session stays a guest, and a
+        # session kept in a project stays in it, also after a relay restart.
         guest = bool(shell.get("guest")) or guest_fence.is_workspace(working_dir)
+        folders = None if guest else (shell.get("project_folders") or project_scope.recall(cerver_session_id))
+        if not guest and not folders:
+            working_dir, folders = project_scope.resolve({}, working_dir)
         resolved_dir = working_dir or os.path.expanduser("~")
         agent = LocalAgent(
             id=agent_id,
@@ -1249,6 +1284,7 @@ class LocalAgentManager:
             session_id=cli_session_id,
             pool_session=guest,
             extra_env=dict(shell["env"]) if guest and shell.get("env") else None,
+            folders=self._with_work_dir(folders, resolved_dir),
         )
         self._agents[agent_id] = agent
         print(
@@ -1860,7 +1896,7 @@ class LocalAgentManager:
         # system prompt on the first spawn, and the harness session retains it
         # across --resume — so the agent persona persists into follow-up turns.
         cli_cmd = self._add_session_tools(agent, cli_cmd)
-        process = spawn_cli_subprocess(cli_cmd, agent.work_dir, extra_env=agent.extra_env, pool_session=agent.pool_session)
+        process = spawn_cli_subprocess(cli_cmd, agent.work_dir, extra_env=agent.extra_env, pool_session=agent.pool_session, folders=agent.folders, sockets=self._sockets(agent))
 
         agent.process = process
         agent.pid = process.pid
@@ -2056,6 +2092,12 @@ class LocalAgentManager:
 
         if cleanup_worktree and agent.worktree_path and agent.repo_dir:
             remove_worktree(agent.repo_dir, agent.worktree_path)
+
+        if agent.folders and not agent.pool_session:
+            from ..computer_runtime import guest_tools, project_scope
+            guest_tools.close(self._sockets(agent))
+            project_scope.close_socket_folder(agent.id)
+            project_scope.drop_empty_folder(agent.work_dir)
 
         # A guest's workspace goes with its session (only ever a cerver-pool dir).
         if getattr(agent, "pool_session", False) and agent.work_dir and "/cerver-pool/" in agent.work_dir:
