@@ -150,9 +150,10 @@ def resolve(metadata: Dict[str, Any], working_dir: Optional[str], shell: bool = 
     want = _real(working_dir) if working_dir else ""
     if want and (not os.path.isdir(want) or _too_wide(want)):
         want = ""
-    key = str(name or metadata.get("project_slug") or "")
-    if not name and key not in listed:
-        key = (_project_of(want, listed) if want else None) or ""
+    # The folder says more than the label: Kompany labels every system's work
+    # "kompany", also when it runs in another project's folder.
+    label = str(metadata.get("project_slug") or "")
+    key = str(name or (_project_of(want, listed) if want else None) or (label if label in listed else ""))
     if key:
         folders = _check(listed[key], policy)
         if not folders:

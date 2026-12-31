@@ -159,6 +159,16 @@ def test_a_folder_brings_its_project(home):
     assert project_scope.resolve({"project_slug": "shop"}, None)[1] == [home + "/app", home + "/docs"]
 
 
+def test_the_folder_wins_over_the_label(home):
+    with open(project_scope.PROJECTS_FILE, "w") as f:
+        json.dump({"shop": [home + "/app"], "runs": [home + "/other"]}, f)
+    assert project_scope.resolve({"project_slug": "shop"}, home + "/other") == (home + "/other", [home + "/other"])
+    assert project_scope.resolve({"project_slug": "shop"}, home + "/app") == (home + "/app", [home + "/app"])
+    # A project named outright is a limit, not a label.
+    with pytest.raises(PermissionError):
+        project_scope.resolve({"project": "shop"}, home + "/other")
+
+
 def test_only_the_owner_opens_a_computer(home):
     rules(home, agent_access="as_you")
     assert project_scope.resolve({}, "/tmp", shell=True) == ("/tmp", None)
