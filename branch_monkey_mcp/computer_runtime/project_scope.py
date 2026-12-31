@@ -3,7 +3,11 @@
 A project is a name and its folders, listed by the owner on the computer in
 ~/.cerver/projects.json:
 
-    {"noknok": ["~/Code/noknok", "~/Documents/noknok"]}
+    {"noknok": ["~/Code/noknok", "~/Documents/noknok"], "blog": "~/Code/blog"}
+
+One folder or several. A session starts in the folder it asks for, when that
+is in the project, or else in the first one listed. It is told all of them: in
+CERVER_PROJECT_FOLDERS, and an agent also in its instructions (folders_note).
 
 A session sees its project's folders and nothing else of the owner's: not
 other projects, not ~/.ssh, not the keys in the relay's own environment. The
@@ -416,6 +420,18 @@ def settings_folder(folders: List[str]) -> str:
     return d
 
 
+def folders_note(folders: Optional[List[str]], cwd: str) -> Optional[str]:
+    """What an agent is told when it has more than the folder it starts in."""
+    from . import agent_policy
+    if not folders or len(folders) < 2 or agent_policy.load()["agent_access"] == "vm":  # a VM gets only cwd
+        return None
+    return "\n".join([
+        f"This session starts in {os.path.realpath(cwd)}. It can open these folders, and no others of the computer's owner:",
+        *(f"- {f}" for f in folders),
+        "Use full paths for the other folders. When you work in one, read its own CLAUDE.md or AGENTS.md first, if it has one.",
+    ])
+
+
 def scoped_env(env: Dict[str, str], given: Dict[str, str], folders: List[str], agent: bool = False) -> Dict[str, str]:
     """The relay's environment holds every project's keys. Pass on the basics,
     for an agent its model login, and what was given to this session."""
@@ -428,6 +444,7 @@ def scoped_env(env: Dict[str, str], given: Dict[str, str], folders: List[str], a
         out.update(XDG_STATE_HOME=os.path.join(cache, "state"), XDG_DATA_HOME=os.path.join(cache, "data"))
     out.update(XDG_CACHE_HOME=cache, UV_CACHE_DIR=os.path.join(cache, "uv"), npm_config_cache=os.path.join(cache, "npm"))
     out.update({str(k): str(v) for k, v in given.items()})
+    out["CERVER_PROJECT_FOLDERS"] = os.pathsep.join(folders)  # like PATH
     return out
 
 

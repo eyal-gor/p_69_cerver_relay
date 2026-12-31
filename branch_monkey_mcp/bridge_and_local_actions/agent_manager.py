@@ -474,6 +474,14 @@ class LocalAgentManager:
         return folders if any(real == f or real.startswith(f + "/") for f in folders) else [*folders, real]
 
     @staticmethod
+    def _instructions(agent, system_prompt: Optional[str] = None) -> Optional[str]:
+        """The system prompt for one turn: the caller's, the saved agent's, and
+        the folders a session kept in a project can open. Never for a guest."""
+        from ..computer_runtime import project_scope
+        note = None if agent.pool_session else project_scope.folders_note(agent.folders, agent.work_dir)
+        return "\n\n".join(p for p in (system_prompt, getattr(agent, "agents_md", None), note) if p) or None
+
+    @staticmethod
     def _sockets(agent) -> str:
         if not agent.folders or agent.pool_session:
             return ""
@@ -517,11 +525,7 @@ class LocalAgentManager:
         # its merged-prompt temp file. This is harness-correct (Claude reads
         # CLAUDE.md, never AGENTS.md) and doesn't clobber files in the workspace,
         # which an AGENTS.md/CLAUDE.md drop in the shared work_dir would.
-        effective_system_prompt = system_prompt
-        if getattr(agent, "agents_md", None):
-            effective_system_prompt = (
-                f"{system_prompt}\n\n{agent.agents_md}" if system_prompt else agent.agents_md
-            )
+        effective_system_prompt = self._instructions(agent, system_prompt)
         cli_cmd = build_run_cli_command(
             provider, final_prompt, system_prompt=effective_system_prompt,
             model=(agent.cli_model or None),
@@ -1876,7 +1880,7 @@ class LocalAgentManager:
         # harness does NOT retain it across --resume, so a follow-up would
         # otherwise revert to the default persona (we saw Claude disavow "Jonny"
         # on turn 2). Same source as the first spawn in _start_cli_process.
-        resume_system_prompt = agent.agents_md if getattr(agent, "agents_md", None) else None
+        resume_system_prompt = self._instructions(agent)
         # Re-apply the model too — it's a per-invocation flag, not session
         # state, so a resume without it reverts to the CLI's default. This is
         # also the hook that makes a mid-conversation model change take effect

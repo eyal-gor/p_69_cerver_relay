@@ -118,6 +118,73 @@ def test_a_git_file_edited_to_point_elsewhere_opens_nothing(home):
     assert project_scope.git_dir(home + "/app") is None
 
 
+def test_one_folder_works_as_before(home):
+    for entry in (home + "/app", [home + "/app"]):
+        with open(project_scope.PROJECTS_FILE, "w") as f:
+            json.dump({"shop": entry}, f)
+        d, folders = project_scope.resolve({"project": "shop"}, None)
+        assert (d, folders) == (home + "/app", [home + "/app"])
+        assert project_scope.folders_note(folders, d) is None
+
+
+def test_a_session_starts_in_the_first_folder_or_the_one_it_asks_for(home):
+    both = [home + "/app", home + "/docs"]
+    assert project_scope.resolve({"project": "shop"}, None) == (home + "/app", both)
+    assert project_scope.resolve({"project": "shop"}, home + "/docs") == (home + "/docs", both)
+
+
+@fenced
+def test_a_command_sees_the_list_of_folders(home):
+    run = start(project="shop", working_dir=home + "/docs", env={"CERVER_PROJECT_FOLDERS": "/Users"})
+    assert run("pwd; echo $CERVER_PROJECT_FOLDERS").split() == [home + "/docs", f"{home}/app:{home}/docs"]
+
+
+@fenced
+def test_an_agent_reaches_every_folder_and_nothing_outside(home):
+    """The agent's fence is wider than a command's (sign-in, tools): same folders."""
+    both = [home + "/app", home + "/docs"]
+    os.symlink(home + "/other", home + "/docs/link")
+
+    def agent(cmd):
+        argv = project_scope.wrap(["/bin/sh", "-c", cmd], both[0], both, "/usr/bin:/bin", agent=True)
+        r = subprocess.run(argv, cwd=both[0], capture_output=True, text=True, timeout=40)
+        return r.stdout + r.stderr
+    assert agent(f"cat f {home}/docs/f") == "text of apptext of docs"
+    assert "ok" in agent(f"echo x > {home}/docs/new && echo ok")
+    for way in (f"{home}/other/f", "../other/f", f"{home}/docs/../other/f", f"{home}/docs/link/f", f"{home}/projects.json"):
+        out = agent(f"cat {way}")
+        assert "text of" not in out and "shop" not in out, way
+    agent(f"echo x > {home}/other/new; mv {home}/docs/f {home}/other/moved; ln {home}/other/f {home}/app/hard")
+    assert sorted(os.listdir(home + "/other")) == ["f"] and not os.path.exists(home + "/app/hard")
+    assert "other" not in agent(f"ls {home}")
+
+
+def test_an_agent_is_told_its_folders_on_every_turn(home):
+    m = LocalAgentManager()
+    m.recover_agent(agent_id="a", cli_session_id="cli", cli_tool="claude", working_dir=home + "/docs", cerver_session_id=None)
+    a = m._agents["a"]
+    a.agents_md = "Be brief."
+    for said in (m._instructions(a, "Hello."), m._instructions(a)):
+        assert "Be brief." in said and f"starts in {home}/docs" in said
+        assert f"- {home}/app\n- {home}/docs\n" in said and home + "/other" not in said
+
+
+@fenced
+def test_a_guest_gets_no_project_folders(home):
+    """Naming a project, or one of its folders, opens nothing for someone else."""
+    run = start(pool_session=True, project="shop", working_dir=home + "/app", cerver_session_id="g")
+    ws = shell_sandbox.get_shell_sandbox(run.id)["working_dir"]
+    out = run(f"pwd; env; cat {home}/app/f {home}/docs/f; ls {home}")
+    assert "text of" not in out and "CERVER_PROJECT_FOLDERS" not in out and "docs\n" not in out
+    run(f"echo x > {home}/docs/new")
+    assert not os.path.exists(home + "/docs/new")
+    m = LocalAgentManager()
+    m.recover_agent(agent_id=run.id, cli_session_id=None, cli_tool="claude", working_dir=home + "/app", cerver_session_id="g")
+    a = m._agents[run.id]
+    assert a.pool_session and a.work_dir == ws and not a.folders and m._instructions(a) is None
+    shell_sandbox.delete_shell_sandbox(run.id)
+
+
 def test_unknown_or_blocked_is_refused(home):
     for bad in ({"project": "nope"}, {"project": "shop", "working_dir": home + "/other"}):
         with pytest.raises(PermissionError):
