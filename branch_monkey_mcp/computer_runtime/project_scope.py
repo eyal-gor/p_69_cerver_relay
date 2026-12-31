@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import sys
 import tempfile
@@ -175,6 +176,29 @@ def resolve(metadata: Dict[str, Any], working_dir: Optional[str], shell: bool = 
     d = _check([want], policy)[0]
     extra = [r for r in map(_real, policy.get("allowed_folders", [])) if os.path.isdir(r)]
     return d, [d, *(r for r in extra if r != d)]
+
+
+# ---- a workflow's model step -------------------------------------------------
+#
+# Cerver sends "one question, one answer" to the owner's Claude as a shell
+# command (subscriptionCommand in the gateway). Ordinary commands can't see
+# Claude's sign-in, so this one command, letter for letter, runs as an agent.
+# The question and system text are base64, the CLI gets no tools but web search.
+_MODEL_STEP = re.compile(
+    r"""set -e
+P=\$\(mktemp\); S=\$\(mktemp\); trap 'rm -f "\$P" "\$S"' EXIT
+base64 -d > "\$P" <<'CERVER_PROMPT_B64'
+[A-Za-z0-9+/=\n]*
+CERVER_PROMPT_B64
+(?P<system>base64 -d > "\$S" <<'CERVER_SYSTEM_B64'
+[A-Za-z0-9+/=\n]*
+CERVER_SYSTEM_B64
+)?claude -p (?:--tools ""|--tools WebSearch --allowedTools WebSearch) --strict-mcp-config(?: --model [A-Za-z0-9][A-Za-z0-9._-]{0,63})?(?(system) --system-prompt-file "\$S") --output-format text < "\$P"\n?"""
+)
+
+
+def is_model_step(command: str) -> bool:
+    return _MODEL_STEP.fullmatch(command) is not None
 
 
 # ---- a session keeps its project across a relay restart ---------------------
