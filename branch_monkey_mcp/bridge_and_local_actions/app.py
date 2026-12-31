@@ -7,6 +7,7 @@ This module creates the FastAPI app, configures middleware, and sets up routes.
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from .local_access import LocalAccessMiddleware, allowed_origins
 from .routes import main_router
 
 # Create the FastAPI app
@@ -16,14 +17,16 @@ app = FastAPI(
     version="0.2.0"
 )
 
-# Add CORS middleware
+# No other site may read from or call this server (see local_access.py)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.add_middleware(LocalAccessMiddleware)  # added last, so it runs first
 
 # Include main router (all routes)
 app.include_router(main_router)

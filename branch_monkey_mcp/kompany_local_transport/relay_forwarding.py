@@ -30,7 +30,12 @@ async def execute_local_request(local_port: int, request: Dict[str, Any]) -> Dic
     method = request.get("method", "GET")
     path = request.get("path", "/")
     body = request.get("body", {})
-    headers = request.get("headers", {})
+    # The cloud checked who is asking. Headers a browser added on the way there
+    # would make the local server refuse this as another site (local_access.py).
+    headers = {
+        k: v for k, v in (request.get("headers") or {}).items()
+        if k.lower() not in ("host", "origin", "referer") and not k.lower().startswith("sec-fetch-")
+    }
     timeout_ms = request.get("timeout_ms")
 
     url = build_local_url(local_port, path)
