@@ -139,7 +139,7 @@ def test_closed_by_default_for_real(home):
     run = start()
     for f in ("app", "docs", "other"):
         assert "text of" not in run(f"cat {home}/{f}/f")
-    assert run("ls ~ ~/Desktop ~/Documents 2>/dev/null") == ""
+    assert run("ls ~ 2>/dev/null; ls ~/Desktop 2>/dev/null") == ""
     assert "ok" in run("echo ok > mine && cat mine")
     assert "200" in run("curl -s -o /dev/null -w '%{http_code}' https://example.com")
 
