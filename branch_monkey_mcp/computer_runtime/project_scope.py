@@ -234,12 +234,21 @@ def _open_folders(folders: List[str]) -> List[str]:
     return out
 
 
+# Where language tools keep the programs themselves. PATH (or a project's own
+# .venv) points at a small file that needs the rest of the folder to start.
+_TOOLCHAINS = (
+    "miniforge3", "miniconda3", "anaconda3", "mambaforge",
+    ".local/share/uv/python", ".pyenv/versions", ".rustup/toolchains",
+)
+
+
 def _read_only(path_value: str, agent: bool) -> List[str]:
-    """Tools on PATH, git's settings, and for an agent the relay's own programs
+    """Tools on PATH, language toolchains, git's settings, and for an agent the relay's own programs
     (its tools bridge runs from there)."""
     home = _real("~")
     out = guest_fence._tool_read_dirs(path_value, with_links=platform.system() == "Darwin")
     out += [p for p in (os.path.join(home, ".gitconfig"), os.path.join(home, ".config/git/config"), os.path.join(home, ".config/git/ignore")) if os.path.exists(p)]
+    out += [p for p in (_real(os.path.join(home, t)) for t in _TOOLCHAINS) if os.path.isdir(p)]
     if agent:
         out += [os.path.realpath(sys.prefix), os.path.realpath(sys.base_prefix), os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))]
         out += guest_fence._links_on_the_way(sys.executable)

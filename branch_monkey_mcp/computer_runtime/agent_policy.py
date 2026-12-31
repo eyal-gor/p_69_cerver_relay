@@ -111,10 +111,20 @@ def report() -> Dict[str, object]:
         # Pool, `cerver run`), after this computer's rules.
         "start_folder": _start_folder(p),
         "enforced_by": why if ok else None,
+        "projects": _project_names(),
     }
     if "problem" in p:
         out["problem"] = p["problem"]
     return out
+
+
+def _project_names() -> List[str]:
+    """Names only, so the owner can tick them on cerver.ai. The folders stay here."""
+    try:
+        from . import project_scope
+        return sorted(project_scope.projects())
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _start_folder(p: Dict[str, object]) -> str:

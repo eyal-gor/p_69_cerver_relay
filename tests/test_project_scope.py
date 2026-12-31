@@ -203,3 +203,16 @@ def test_a_guest_that_becomes_an_agent_stays_a_guest(home):
     m.recover_agent(agent_id="later", cli_session_id="cli", cli_tool="claude", working_dir=ws, cerver_session_id="s2")
     assert m._agents["later"].pool_session
     shell_sandbox.delete_shell_sandbox(run.id)
+
+
+def test_the_owner_sees_project_names_never_folders(home):
+    r = agent_policy.report()
+    assert r["projects"] == ["shop"]
+    os.remove(project_scope.PROJECTS_FILE)
+    assert agent_policy.report()["projects"] == []
+
+
+def test_language_toolchains_can_start(monkeypatch, home):
+    os.makedirs(home + "/miniforge3/lib")
+    monkeypatch.setattr(project_scope, "_real", lambda p: home if p == "~" else os.path.realpath(p))
+    assert os.path.realpath(home + "/miniforge3") in project_scope._read_only("/usr/bin", False)
