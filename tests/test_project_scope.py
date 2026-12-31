@@ -144,6 +144,14 @@ def test_closed_by_default_for_real(home):
     assert "200" in run("curl -s -o /dev/null -w '%{http_code}' https://example.com")
 
 
+def test_allowed_folders_come_only_with_a_named_folder(home):
+    rules(home, agent_access="own_folder", allowed_folders=[home])
+    d, folders = project_scope.resolve({}, None, shell=True)
+    assert folders == [d] and os.listdir(d) == []
+    assert project_scope.resolve({}, home + "/other")[1] == [home + "/other", home]
+    assert project_scope.resolve({"project": "shop"}, None)[1] == [home + "/app", home + "/docs"]
+
+
 def test_a_folder_brings_its_project(home):
     os.makedirs(home + "/app/src")
     assert project_scope.resolve({}, home + "/app/src") == (home + "/app/src", [home + "/app", home + "/docs"])

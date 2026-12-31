@@ -167,7 +167,12 @@ def resolve(metadata: Dict[str, Any], working_dir: Optional[str], shell: bool = 
     if not want and policy.get("start_folder"):
         want = _real(str(policy["start_folder"]))
         want = "" if _too_wide(want) else want
-    d = _check([want], policy)[0] if want else _empty_folder()
+    if not want:
+        # Nothing was named, so nothing is opened: not the owner's
+        # allowed_folders either. Those come on top of a named folder.
+        d = _empty_folder()
+        return d, [d]
+    d = _check([want], policy)[0]
     extra = [r for r in map(_real, policy.get("allowed_folders", [])) if os.path.isdir(r)]
     return d, [d, *(r for r in extra if r != d)]
 
