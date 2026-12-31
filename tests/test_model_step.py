@@ -23,6 +23,7 @@ def test_the_gateways_command_is_recognised():
     assert project_scope.is_model_step(SYSTEM)
     assert project_scope.is_model_step(PLAIN.replace('--tools ""', "--tools WebSearch --allowedTools WebSearch"))
     assert project_scope.is_model_step(PLAIN.replace(" --model sonnet", ""))
+    assert project_scope.is_model_step(PLAIN.replace("-config", '-config --setting-sources "" --no-session-persistence'))  # Kompany
 
 
 @pytest.mark.parametrize("command", [

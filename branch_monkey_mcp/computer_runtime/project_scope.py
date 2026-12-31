@@ -181,7 +181,7 @@ def resolve(metadata: Dict[str, Any], working_dir: Optional[str], shell: bool = 
 # ---- a workflow's model step -------------------------------------------------
 #
 # Cerver sends "one question, one answer" to the owner's Claude as a shell
-# command (subscriptionCommand in the gateway). Ordinary commands can't see
+# command (subscriptionCommand in the gateway, claudeQuestion in Kompany). Ordinary commands can't see
 # Claude's sign-in, so this one command, letter for letter, runs as an agent.
 # The question and system text are base64, the CLI gets no tools but web search.
 _MODEL_STEP = re.compile(
@@ -193,7 +193,7 @@ CERVER_PROMPT_B64
 (?P<system>base64 -d > "\$S" <<'CERVER_SYSTEM_B64'
 [A-Za-z0-9+/=\n]*
 CERVER_SYSTEM_B64
-)?claude -p (?:--tools ""|--tools WebSearch --allowedTools WebSearch) --strict-mcp-config(?: --model [A-Za-z0-9][A-Za-z0-9._-]{0,63})?(?(system) --system-prompt-file "\$S") --output-format text < "\$P"\n?"""
+)?claude -p (?:--tools ""|--tools WebSearch --allowedTools WebSearch) --strict-mcp-config(?: --setting-sources "" --no-session-persistence)?(?: --model [A-Za-z0-9][A-Za-z0-9._-]{0,63})?(?(system) --system-prompt-file "\$S") --output-format text < "\$P"\n?"""
 )
 
 
