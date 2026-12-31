@@ -85,6 +85,18 @@ def test_ordinary_work_still_works(home):
     assert "one" in tree("git log --oneline")
 
 
+def test_tool_settings_are_kept_per_project(home):
+    a, b, a2 = (project_scope.scoped_env({}, {}, f)["XDG_CONFIG_HOME"] for f in (["/a"], ["/b"], ["/a"]))
+    assert a == a2 != b
+    if guest_fence.fence_status()[0]:
+        other = os.path.join(project_scope.settings_folder([home + "/other"]), "login")
+        with open(other, "w") as f:
+            f.write("their login")
+        run = start(project="shop")
+        assert "their login" not in run(f"cat {other}")
+        assert "ok" in run("mkdir -p $XDG_CONFIG_HOME && echo ok > $XDG_CONFIG_HOME/x && cat $XDG_CONFIG_HOME/x")
+
+
 @fenced
 def test_a_tool_installed_in_the_home_folder_works(home, monkeypatch):
     """npm under ~/.nvm: node looks up every folder on the way to the script."""

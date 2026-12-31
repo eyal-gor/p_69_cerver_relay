@@ -125,7 +125,7 @@ async def run_in_shell_sandbox(
         # Kept in its project (project_scope.py).
         path_value = _guest_path()
         env = {**os.environ, "PATH": path_value}
-        env = project_scope.scoped_env(env, extra) if record["folders"] else {**env, **extra}
+        env = project_scope.scoped_env(env, extra, record["folders"]) if record["folders"] else {**env, **extra}
         proc = await asyncio.create_subprocess_exec(
             *project_scope.wrap(["/bin/sh", "-c", command], record["working_dir"], record["folders"], path_value),
             cwd=record["working_dir"],

@@ -25,6 +25,7 @@ fence. It is not a virtual machine.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -213,7 +214,9 @@ def seatbelt_profile(cwd: str, folders: List[str], path_value: str, agent: bool,
             f'(allow file-read* (literal "/Users") (literal {q(home)}))',
             # Programs other sessions run, and other sessions' leftovers.
             '(deny file-write* (subpath "/opt") (subpath "/usr/local") (subpath "/Applications") (subpath "/Library"))',
-            f"(deny file-read* file-write* network-outbound (subpath {q(guest_fence._pool_dir())}))",
+            f"(deny file-read* file-write* network-outbound (subpath {q(guest_fence._pool_dir())}) (subpath {q(_settings_root())}) (subpath {q(_sockets_root())}))",
+            f"(allow file-read* file-write* network-outbound (subpath {q(settings_folder(folders))}))",
+            f"(allow file-read-metadata (literal {q(_settings_root())}) (literal {q(_sockets_root())}))",
         ]
         # A path is only reachable when the folders above it can be looked up.
         above = set()
@@ -262,9 +265,10 @@ def bwrap_args(cwd: str, folders: List[str], path_value: str, agent: bool, polic
     args = ["bwrap", "--bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     if folders:
         args = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--bind", "/tmp", "/tmp"]
-        for d in ("/home", "/root", "/run/user", guest_fence._pool_dir()):
+        for d in ("/home", "/root", "/run/user", guest_fence._pool_dir(), _settings_root(), _sockets_root()):
             if os.path.isdir(d):
                 args += ["--tmpfs", d]
+        args += ["--bind", settings_folder(folders), settings_folder(folders)]
         for d in _read_only(path_value, agent):
             if os.path.exists(d):
                 args += ["--ro-bind", d, d]
@@ -313,12 +317,31 @@ def wrap(argv: List[str], cwd: str, folders: List[str], path_value: str, agent: 
     return [*bwrap_args(cwd, folders, path_value, agent, policy, sockets), *argv]
 
 
-def scoped_env(env: Dict[str, str], given: Dict[str, str], agent: bool = False) -> Dict[str, str]:
+def _settings_root() -> str:
+    return os.path.join(os.path.realpath(tempfile.gettempdir()), f"cerver-projects-{os.getuid()}")
+
+
+def _sockets_root() -> str:
+    return os.path.join("/private/tmp" if platform.system() == "Darwin" else tempfile.gettempdir(), f"cerver-tools-{os.getuid()}")
+
+
+def settings_folder(folders: List[str]) -> str:
+    key = hashlib.sha256("\n".join(sorted(folders)).encode()).hexdigest()[:12]
+    d = os.path.join(_settings_root(), key)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def scoped_env(env: Dict[str, str], given: Dict[str, str], folders: List[str], agent: bool = False) -> Dict[str, str]:
     """The relay's environment holds every project's keys. Pass on the basics,
     for an agent its model login, and what was given to this session."""
     out = {k: v for k, v in env.items() if k in _ENV_KEEP or (agent and k.startswith(_ENV_MODEL))}
-    cache = os.path.join(tempfile.gettempdir(), f"cerver-cache-{os.getuid()}")
-    os.makedirs(cache, mode=0o700, exist_ok=True)
+    # Tools keep settings, logins and downloads in the home folder. Each project
+    # gets a place of its own for them, so nothing passes between projects.
+    cache = settings_folder(folders)
+    out.update(XDG_CONFIG_HOME=os.path.join(cache, "config"))
+    if not agent:
+        out.update(XDG_STATE_HOME=os.path.join(cache, "state"), XDG_DATA_HOME=os.path.join(cache, "data"))
     out.update(XDG_CACHE_HOME=cache, UV_CACHE_DIR=os.path.join(cache, "uv"), npm_config_cache=os.path.join(cache, "npm"))
     out.update({str(k): str(v) for k, v in given.items()})
     return out
@@ -326,7 +349,7 @@ def scoped_env(env: Dict[str, str], given: Dict[str, str], agent: bool = False) 
 
 def socket_folder(agent_id: str) -> str:
     """A private folder for an agent's tools socket, outside its project."""
-    d = os.path.join("/private/tmp" if platform.system() == "Darwin" else tempfile.gettempdir(), f"cerver-tools-{os.getuid()}", agent_id)
+    d = os.path.join(_sockets_root(), agent_id)
     os.makedirs(d, mode=0o700, exist_ok=True)
     return d
 

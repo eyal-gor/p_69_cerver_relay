@@ -301,7 +301,7 @@ def spawn_cli_subprocess(
         if agent_policy.load()["agent_access"] == "vm":
             args = agent_policy.wrap(args, cwd, env.get("PATH", ""), env=env)
         else:
-            env = project_scope.scoped_env(env, {**(cli_cmd.env_inject or {}), **(extra_env or {})}, agent=True)
+            env = project_scope.scoped_env(env, {**(cli_cmd.env_inject or {}), **(extra_env or {})}, folders, agent=True)
             args = project_scope.wrap(args, cwd, folders, env.get("PATH", ""), agent=True, sockets=sockets)
     else:
         # Your own agent: this computer's security rules (agent_policy.py),
