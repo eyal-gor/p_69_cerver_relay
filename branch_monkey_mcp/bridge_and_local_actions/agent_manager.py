@@ -1219,10 +1219,14 @@ class LocalAgentManager:
         # makes send_input spawn a fresh CLI with that message, which is what
         # the first turn would have done anyway. Before this, the message was
         # answered 404, cerver swallowed it, and the chat waited forever.
-        if not working_dir:
-            from ..cerver_compute.shell_sandbox import get_shell_sandbox
-            shell = get_shell_sandbox(agent_id)
-            working_dir = (shell or {}).get("working_dir")
+        from ..cerver_compute.shell_sandbox import get_shell_sandbox
+        from ..computer_runtime import guest_fence
+        shell = get_shell_sandbox(agent_id) or {}
+        if not working_dir or shell.get("guest"):
+            working_dir = shell.get("working_dir")
+        # Someone else's session stays a guest when an agent takes it over,
+        # also after a relay restart (then only its workspace path tells).
+        guest = bool(shell.get("guest")) or guest_fence.is_workspace(working_dir)
         resolved_dir = working_dir or os.path.expanduser("~")
         agent = LocalAgent(
             id=agent_id,
@@ -1243,6 +1247,8 @@ class LocalAgentManager:
                 else None
             ),
             session_id=cli_session_id,
+            pool_session=guest,
+            extra_env=dict(shell["env"]) if guest and shell.get("env") else None,
         )
         self._agents[agent_id] = agent
         print(

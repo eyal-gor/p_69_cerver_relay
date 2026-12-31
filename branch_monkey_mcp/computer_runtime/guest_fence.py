@@ -144,6 +144,11 @@ def _pool_dir() -> str:
     return "/private/tmp/cerver-pool" if platform.system() == "Darwin" else os.path.join(tempfile.gettempdir(), "cerver-pool")
 
 
+def is_workspace(path: Optional[str]) -> bool:
+    """Is this folder a guest's workspace (or what is left of one)?"""
+    return bool(path) and _under(str(path), [os.path.realpath(_pool_dir())])
+
+
 def new_workspace(hint: str = "") -> str:
     """A fresh, empty folder for one guest session, outside every home."""
     global had_guest
