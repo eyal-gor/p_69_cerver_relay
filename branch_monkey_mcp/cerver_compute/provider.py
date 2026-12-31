@@ -159,6 +159,11 @@ async def create_provider_session(
     agents_md = metadata.get("agents_md") if isinstance(metadata, dict) else None
     if not isinstance(agents_md, str):
         agents_md = None
+    folders = None
+    if not pool_session:
+        from ..computer_runtime import project_scope
+        payload["working_dir"], folders = project_scope.resolve(metadata or {}, payload["working_dir"])
+        project_scope.remember(cerver_session_id, folders)
     created = await agent_manager.create(
         task_title=payload["title"],
         task_description=payload["description"],
@@ -174,6 +179,7 @@ async def create_provider_session(
         complete_on_exit=complete_on_exit,
         pool_session=pool_session,
         agents_md=agents_md,
+        folders=folders,
     )
 
     agent_id = created.get("id")

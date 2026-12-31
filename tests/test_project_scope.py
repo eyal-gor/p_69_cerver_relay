@@ -1,0 +1,143 @@
+"""A session kept in one project: what it can open, and what it can't."""
+
+import asyncio
+import json
+import os
+import platform
+import shutil
+import subprocess
+import tempfile
+import uuid
+
+import pytest
+
+from branch_monkey_mcp.bridge_and_local_actions.agent_manager import LocalAgentManager
+from branch_monkey_mcp.cerver_compute import shell_sandbox
+from branch_monkey_mcp.computer_runtime import agent_policy, guest_fence, project_scope
+
+fenced = pytest.mark.skipif(not guest_fence.fence_status()[0], reason="no fence here")
+
+
+@pytest.fixture
+def home(monkeypatch):
+    """Three folders in the real home (the fence is about /Users), and a list with one project of two."""
+    root = os.path.join(os.path.expanduser("~"), f"cerver-scope-test-{uuid.uuid4().hex[:8]}")
+    for d in ("app", "docs", "other"):
+        os.makedirs(os.path.join(root, d))
+        with open(os.path.join(root, d, "f"), "w") as f:
+            f.write(f"text of {d}")
+    monkeypatch.setattr(project_scope, "PROJECTS_FILE", os.path.join(root, "projects.json"))
+    monkeypatch.setattr(project_scope, "SAVED_FILE", os.path.join(root, "saved.json"))
+    monkeypatch.setattr(agent_policy, "RULES_FILE", os.path.join(root, "none"))
+    monkeypatch.setattr(agent_policy, "POLICY_FILE", os.path.join(root, "rules.json"))
+    monkeypatch.setattr(agent_policy, "WORK_ROOT", os.path.join(root, "work"))
+    with open(project_scope.PROJECTS_FILE, "w") as f:
+        json.dump({"shop": [root + "/app", root + "/docs"]}, f)
+    yield root
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def rules(root, **r):
+    with open(os.path.join(root, "rules.json"), "w") as f:
+        json.dump(r, f)
+
+
+def start(**metadata):
+    sid = shell_sandbox.create_shell_sandbox(metadata, None)["sandbox_id"]
+
+    def run(cmd):
+        r = asyncio.run(shell_sandbox.run_in_shell_sandbox(sid, cmd, 40))
+        return r["stdout"] + r["stderr"]
+    run.id = sid
+    return run
+
+
+@fenced
+def test_a_project_is_all_of_its_folders_and_no_other(home):
+    run = start(project="shop")
+    assert run("pwd").strip() == home + "/app"
+    assert run(f"cat f {home}/docs/f") == "text of apptext of docs"
+    assert "ok" in run(f"echo x > {home}/docs/new && echo ok")
+    assert "text of" not in run(f"cat {home}/other/f")
+    run(f"echo x > {home}/other/new")
+    assert not os.path.exists(home + "/other/new")
+    run(f"ln -s {home}/other link")
+    assert "text of" not in run("cat link/f")
+    assert "shop" not in run(f"cat {home}/projects.json")
+
+
+@fenced
+def test_the_relays_keys_stay_out_and_the_sessions_own_come_in(home, monkeypatch):
+    monkeypatch.setenv("OTHER_PROJECT_KEY", "secret-1")
+    out = start(project="shop", env={"SHOP_KEY": "mine"})("env")
+    assert "secret-1" not in out and "SSH_AUTH_SOCK" not in out and "SHOP_KEY=mine" in out
+
+
+@fenced
+def test_ordinary_work_still_works(home):
+    subprocess.run("git init -q . && git add -A && git -c user.name=t -c user.email=t@t commit -qm one && git worktree add -q ../tree",
+                   shell=True, cwd=home + "/app", check=True)
+    run = start(project="shop")
+    assert "one" in run("git log --oneline")
+    assert "200" in run("curl -s -o /dev/null -w '%{http_code}' https://example.com")
+    assert "hi" in run("python3 -c 'print(\"hi\")'")
+    tree = start(access="own_folder", working_dir=home + "/tree")
+    assert "one" in tree("git log --oneline")
+
+
+def test_a_git_file_edited_to_point_elsewhere_opens_nothing(home):
+    os.makedirs(home + "/other/.git/worktrees/x")
+    with open(home + "/other/.git/worktrees/x/gitdir", "w") as f:
+        f.write(home + "/somewhere/.git")
+    with open(home + "/app/.git", "w") as f:
+        f.write(f"gitdir: {home}/other/.git/worktrees/x")
+    assert project_scope.git_dir(home + "/app") is None
+
+
+def test_unknown_or_too_wide_is_refused(home):
+    for bad in ({"project": "nope"}, {"project": "shop", "working_dir": home + "/other"},
+                {"access": "own_folder"}, {"access": "own_folder", "working_dir": "~"},
+                {"access": "own_folder", "working_dir": "/"}):
+        with pytest.raises(PermissionError):
+            project_scope.resolve(bad, bad.get("working_dir"))
+    rules(home, blocked_folders=[home + "/docs"])
+    with pytest.raises(PermissionError):
+        project_scope.resolve({"project": "shop"}, None)
+
+
+def test_a_session_that_names_no_project_is_unchanged(home):
+    assert project_scope.resolve({"project_slug": "default"}, "/tmp", shell=True) == ("/tmp", None)
+    assert project_scope.resolve({"project_slug": "shop"}, None)[1] == [home + "/app", home + "/docs"]
+
+
+@fenced
+def test_rules_for_the_whole_computer_hold_for_commands(home):
+    rules(home, agent_access="as_you", blocked_folders=[home + "/other"])
+    run = start(working_dir=home + "/app")
+    assert "text of docs" in run(f"cat {home}/docs/f")
+    assert "text of" not in run(f"cat {home}/other/f")
+    rules(home, agent_access="own_folder", blocked_folders=[])
+    run = start(working_dir=home + "/app")
+    assert "text of app" in run("cat f") and "text of" not in run(f"cat {home}/docs/f")
+
+
+def test_an_agent_that_takes_a_session_over_keeps_its_limits(home):
+    m = LocalAgentManager()
+    run = start(project="shop", cerver_session_id="s1")
+    m.recover_agent(agent_id=run.id, cli_session_id=None, cli_tool="claude", working_dir=None, cerver_session_id="s1")
+    assert m._agents[run.id].folders == [home + "/app", home + "/docs"]
+    m.recover_agent(agent_id="later", cli_session_id="cli", cli_tool="claude", working_dir=home + "/app", cerver_session_id="s1")      # after a restart
+    assert m._agents["later"].folders == [home + "/app", home + "/docs"]
+
+
+@fenced
+def test_a_guest_that_becomes_an_agent_stays_a_guest(home):
+    m = LocalAgentManager()
+    run = start(pool_session=True, env={"TOKEN": "t"})
+    ws = shell_sandbox.get_shell_sandbox(run.id)["working_dir"]
+    m.recover_agent(agent_id=run.id, cli_session_id=None, cli_tool="claude", working_dir="/Users", cerver_session_id="s2")
+    a = m._agents[run.id]
+    assert a.pool_session and a.work_dir == ws and a.extra_env == {"TOKEN": "t"}
+    m.recover_agent(agent_id="later", cli_session_id="cli", cli_tool="claude", working_dir=ws, cerver_session_id="s2")
+    assert m._agents["later"].pool_session
+    shell_sandbox.delete_shell_sandbox(run.id)

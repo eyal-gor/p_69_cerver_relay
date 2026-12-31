@@ -25,6 +25,8 @@ for pkg in ("branch_monkey_mcp", "branch_monkey_mcp.computer_runtime", "branch_m
     sys.modules[pkg] = types.ModuleType(pkg); sys.modules[pkg].__path__ = []
 fence = load("branch_monkey_mcp.computer_runtime.guest_fence", os.path.join(HERE, "guest_fence.py"))
 sys.modules["branch_monkey_mcp.computer_runtime"].guest_fence = fence
+for mod in ("agent_policy", "project_scope"):
+    setattr(sys.modules["branch_monkey_mcp.computer_runtime"], mod, load(f"branch_monkey_mcp.computer_runtime.{mod}", os.path.join(HERE, f"{mod}.py")))
 shell = load("branch_monkey_mcp.cerver_compute.shell_sandbox", os.path.join(HERE, "..", "cerver_compute", "shell_sandbox.py"))
 
 ok, how = fence.fence_status()
