@@ -18,7 +18,9 @@ and write the owner's opt-in shared folder (``CERVER_POOL_SHARE_DIR``, or
 What a guest cannot do: read or write anything under /Users or /home (other
 than the workspace, the shared folder and the directories its tools live in,
 read-only), write anywhere else on the system, use the keychain tool or
-AppleScript, or signal the owner's processes.
+AppleScript, open an app (it would start outside the fence), signal the
+owner's processes, or reach the relay's own local server, which runs commands
+as the owner. A guest agent gets its session's tools another way: guest_tools.py.
 
 If no fence is available (Linux without bwrap, Windows), guest sessions are
 refused: ``fence_status()`` says why, and the relay reports
@@ -35,6 +37,11 @@ import uuid
 from typing import Dict, List, Optional, Tuple
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+# The relay's local server; run_server() sets the port it really uses.
+RELAY_PORT = 18081
+# True once this relay has made a guest workspace (see guest_caller.py).
+had_guest = False
 
 # Agent CLIs and runtimes often live in the owner's home (~/.local/bin/claude,
 # ~/.nvm, ~/.bun). Their directories are readable inside the fence (never
@@ -132,9 +139,16 @@ def _depth_in_home(path: str) -> int:
     return 99
 
 
+def _pool_dir() -> str:
+    """Where every guest's workspace lives."""
+    return "/private/tmp/cerver-pool" if platform.system() == "Darwin" else os.path.join(tempfile.gettempdir(), "cerver-pool")
+
+
 def new_workspace(hint: str = "") -> str:
     """A fresh, empty folder for one guest session, outside every home."""
-    base = "/private/tmp/cerver-pool" if platform.system() == "Darwin" else os.path.join(tempfile.gettempdir(), "cerver-pool")
+    global had_guest
+    had_guest = True
+    base = _pool_dir()
     os.makedirs(base, mode=0o755, exist_ok=True)
     safe = "".join(c for c in hint if c.isalnum() or c in "-_")[:40] or uuid.uuid4().hex[:12]
     ws = os.path.join(base, f"{safe}-{uuid.uuid4().hex[:6]}")
@@ -177,7 +191,11 @@ def seatbelt_profile(workspace: str, path_value: str) -> str:
         # No writes anywhere…
         "(deny file-write* (subpath \"/\"))",
         # …except the workspace and devices (/dev/null, ttys).
+        # Other guests' workspaces, their files and their tools sockets, are closed.
+        f"(deny file-read* (subpath {_sb_str(_pool_dir())}))",
+        f"(deny network-outbound (subpath {_sb_str(_pool_dir())}))",
         f"(allow file-read* file-write* (subpath {_sb_str(ws)}))",
+        f"(allow network-outbound (subpath {_sb_str(ws)}))",
         "(allow file-write* (subpath \"/dev\"))",
     ]
     if share:
@@ -187,6 +205,13 @@ def seatbelt_profile(workspace: str, path_value: str) -> str:
     lines += [
         # Keychain and app scripting are ways out of the fence.
         "(deny process-exec (literal \"/usr/bin/security\") (literal \"/usr/bin/osascript\"))",
+        # An app opened by the system runs outside the fence, and so does work
+        # handed to launchd or asked of another app.
+        "(deny lsopen)",
+        "(deny job-creation)",
+        "(deny appleevent-send)",
+        # The relay's local server would run a guest's command as the owner.
+        f"(deny network-outbound (remote ip \"localhost:{RELAY_PORT}\"))",
         # Only its own processes.
         "(deny signal)",
         "(allow signal (target same-sandbox))",
@@ -198,7 +223,8 @@ def bwrap_args(workspace: str, path_value: str) -> List[str]:
     """The Linux fence: the system read-only, homes empty, the workspace bound in."""
     ws = os.path.realpath(workspace)
     args = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-    for d in ("/home", "/root", "/run/user", "/var/tmp"):
+    # The pool folder is emptied too: a guest sees no other guest's workspace.
+    for d in ("/home", "/root", "/run/user", "/var/tmp", _pool_dir()):
         if os.path.isdir(d):
             args += ["--tmpfs", d]
     for d in _tool_read_dirs(path_value):

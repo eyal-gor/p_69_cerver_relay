@@ -39,5 +39,7 @@ app.include_router(project_discovery_router)
 def run_server(port: int = 18081, host: str = "127.0.0.1"):
     """Run the FastAPI server."""
     import uvicorn
+    from ..computer_runtime import guest_fence
+    guest_fence.RELAY_PORT = port
     print(f"\n[Server] Starting local agent server on http://{host}:{port}")
     uvicorn.run(app, host=host, port=port, log_level="warning")

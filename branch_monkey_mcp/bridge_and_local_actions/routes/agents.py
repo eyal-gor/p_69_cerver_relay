@@ -1089,9 +1089,12 @@ async def session_tools_list(session_id: str):
 
 @router.post("/session-tools/{session_id}/call")
 async def session_tools_call(session_id: str, request: Request):
+    return await call_session_tool(session_id, await request.json())
+
+
+async def call_session_tool(session_id: str, body: dict):
     import httpx
     base, headers = _cerver_target()
-    body = await request.json()
     async with httpx.AsyncClient(timeout=300) as client:
         res = await client.post(f"{base}/v2/sessions/{session_id}/tools/call", headers=headers, json=body)
     try:

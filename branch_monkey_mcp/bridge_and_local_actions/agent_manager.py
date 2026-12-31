@@ -465,7 +465,13 @@ class LocalAgentManager:
             port = t.local_port if t else 18081
         except Exception:
             port = 18081
-        return with_session_tools(cli_cmd, agent.cli_tool, agent.tools_session, port)
+        socket = ""
+        if agent.pool_session:
+            # A guest can't reach the local server; it gets a socket of its own.
+            from ..computer_runtime import guest_tools
+            socket = guest_tools.path_for(agent.work_dir)
+            asyncio.get_running_loop().create_task(guest_tools.serve(agent.work_dir, agent.tools_session))
+        return with_session_tools(cli_cmd, agent.cli_tool, agent.tools_session, port, socket)
 
     def _get_provider(self, agent: LocalAgent) -> CliProvider:
         """Get the CLI provider for an agent."""
@@ -2047,6 +2053,8 @@ class LocalAgentManager:
 
         # A guest's workspace goes with its session (only ever a cerver-pool dir).
         if getattr(agent, "pool_session", False) and agent.work_dir and "/cerver-pool/" in agent.work_dir:
+            from ..computer_runtime import guest_tools
+            guest_tools.close(agent.work_dir)
             shutil.rmtree(agent.work_dir, ignore_errors=True)
 
         del self._agents[agent_id]

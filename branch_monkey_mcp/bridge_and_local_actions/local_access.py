@@ -17,14 +17,20 @@ relay_forwarding.execute_local_request drops their browser headers.
 
 For local development of a page on another port, list its origin in
 CERVER_ALLOWED_ORIGINS (comma separated).
+
+Commands in the guest fence are refused too: by the fence itself on macOS, and
+here on Linux (guest_caller.py).
 """
 
+import asyncio
 import os
 from typing import List
 from urllib.parse import urlsplit
 
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
+
+from ..computer_runtime import guest_caller, guest_fence
 
 LOCAL_NAMES = ("localhost", "127.0.0.1", "::1")
 
@@ -63,6 +69,10 @@ class LocalAccessMiddleware:
     async def __call__(self, scope, receive, send):
         if scope["type"] in ("http", "websocket"):
             why = refusal(scope.get("method", "GET"), scope["path"], Headers(scope=scope))
+            client = scope.get("client")
+            if not why and guest_fence.had_guest and client:
+                if await asyncio.to_thread(guest_caller.is_guest, client[1]):
+                    why = "Guest sessions can't use this computer's local server."
             if why:
                 if scope["type"] == "websocket":
                     await receive()

@@ -8,7 +8,7 @@ the relay's own local server (which adds the relay's cerver credentials), so
 no key is written into the CLI's config.
 
     python -m branch_monkey_mcp.tools_bridge
-    env: CERVER_SESSION_ID, RELAY_LOCAL_PORT
+    env: CERVER_SESSION_ID, and RELAY_LOCAL_PORT or (a guest) RELAY_TOOLS_SOCKET
 """
 
 import asyncio
@@ -22,16 +22,21 @@ from mcp.server.stdio import stdio_server
 
 SESSION_ID = os.environ.get("CERVER_SESSION_ID", "")
 BASE = f"http://127.0.0.1:{os.environ.get('RELAY_LOCAL_PORT', '18081')}/api/local-claude/session-tools/{SESSION_ID}"
+SOCKET = os.environ.get("RELAY_TOOLS_SOCKET", "")
 
 server = Server("kompany")
 
 
 @server.list_tools()
 async def list_tools() -> list[types.Tool]:
-    async with httpx.AsyncClient(timeout=30) as client:
-        res = await client.get(BASE)
-        res.raise_for_status()
-        tools = res.json().get("tools", [])
+    if SOCKET:
+        from .computer_runtime import guest_tools
+        tools = (await guest_tools.ask(SOCKET, {"op": "list"})).get("tools", [])
+    else:
+        async with httpx.AsyncClient(timeout=30) as client:
+            res = await client.get(BASE)
+            res.raise_for_status()
+            tools = res.json().get("tools", [])
     return [
         types.Tool(name=t["name"], description=t.get("description") or "", inputSchema=t.get("input_schema") or {"type": "object", "properties": {}})
         for t in tools
@@ -40,17 +45,23 @@ async def list_tools() -> list[types.Tool]:
 
 @server.call_tool()
 async def call_tool(name: str, arguments: dict) -> list[types.TextContent]:
-    async with httpx.AsyncClient(timeout=300) as client:
-        res = await client.post(f"{BASE}/call", json={"tool_name": name, "tool_input": arguments or {}})
-        try:
-            body = res.json()
-        except ValueError:
-            body = {"content": res.text, "is_error": True}
+    ok = True
+    if SOCKET:
+        from .computer_runtime import guest_tools
+        body = await guest_tools.ask(SOCKET, {"op": "call", "tool_name": name, "tool_input": arguments or {}})
+    else:
+        async with httpx.AsyncClient(timeout=300) as client:
+            res = await client.post(f"{BASE}/call", json={"tool_name": name, "tool_input": arguments or {}})
+            ok = res.is_success
+            try:
+                body = res.json()
+            except ValueError:
+                body = {"content": res.text, "is_error": True}
     text = body.get("content")
     if not isinstance(text, str):
         text = str(text)
-    if body.get("is_error") or not res.is_success:
-        raise RuntimeError(text or f"tool call failed ({res.status_code})")
+    if body.get("is_error") or not ok:
+        raise RuntimeError(text or "tool call failed")
     return [types.TextContent(type="text", text=text)]
 
 
