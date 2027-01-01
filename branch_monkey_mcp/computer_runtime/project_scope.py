@@ -352,7 +352,8 @@ def seatbelt_profile(cwd: str, folders: List[str], path_value: str, agent: bool,
             "(deny signal)", "(allow signal (target same-sandbox))",
         ]
     # Ways to have something else do it outside the fence.
-    lines += ["(deny lsopen)", "(deny job-creation)", "(deny appleevent-send)",
+    # launchctl also stops the owner's scheduled jobs, and restarts them: also the relay.
+    lines += ["(deny lsopen)", "(deny job-creation)", "(deny appleevent-send)", '(deny process-exec (literal "/bin/launchctl"))',
               f"(deny network-outbound (remote ip \"localhost:{guest_fence.RELAY_PORT}\"))"]
     if sockets:
         lines.append(f"(allow file-read* network-outbound (subpath {q(sockets)}))")

@@ -209,7 +209,7 @@ def seatbelt_profile(workspace: str, path_value: str) -> str:
         lines.append(f"(allow file-read* (subpath {_sb_str(d)}))")
     lines += [
         # Keychain and app scripting are ways out of the fence.
-        "(deny process-exec (literal \"/usr/bin/security\") (literal \"/usr/bin/osascript\"))",
+        "(deny process-exec (literal \"/usr/bin/security\") (literal \"/usr/bin/osascript\") (literal \"/bin/launchctl\"))",
         # An app opened by the system runs outside the fence, and so does work
         # handed to launchd or asked of another app.
         "(deny lsopen)",

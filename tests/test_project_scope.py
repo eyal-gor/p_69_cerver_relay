@@ -435,3 +435,23 @@ def test_a_lost_session_in_two_projects_is_an_answer_not_a_crash(home):
     with pytest.raises(HTTPException) as e:
         LocalAgentManager().recover_agent(agent_id="z", cli_session_id="cli", cli_tool="claude", working_dir=home + "/app", cerver_session_id="gone")
     assert e.value.status_code == 409 and "more than one project" in e.value.detail
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="launchd is a Mac thing")
+@fenced
+def test_a_session_cant_stop_the_owners_scheduled_jobs(home):
+    label = f"ai.cerver.scope-test-{uuid.uuid4().hex[:8]}"
+    target = f"gui/{os.getuid()}/{label}"
+
+    def there():
+        return subprocess.run(["launchctl", "print", target], capture_output=True).returncode == 0
+    subprocess.run(["launchctl", "submit", "-l", label, "--", "/bin/sleep", "600"], check=True)
+    try:
+        assert there()
+        run = start(project="shop")
+        for tool in ("launchctl", "cp /bin/launchctl ./tool && ./tool", "ln -s /bin/launchctl ./link && ./link"):
+            run(f"{tool} bootout {target}")
+            run(f"{tool.split(' && ')[-1]} remove {label}")
+            assert there(), tool
+    finally:
+        subprocess.run(["launchctl", "remove", label], capture_output=True)
