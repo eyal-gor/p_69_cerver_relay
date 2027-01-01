@@ -1,0 +1,162 @@
+"""An agent without keys gets one commit pushed, after a yes, and nothing else."""
+
+import json
+import subprocess
+
+import pytest
+
+from branch_monkey_mcp.computer_runtime import approved_push as ap
+
+
+def git(cwd, *a):
+    return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=T", "-c", "user.email=t@t", *a], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def commit(repo, name, text="x"):
+    (repo / name).write_text(text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", f"Add {name}")
+    return git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(ap, "SETTINGS", tmp_path / "push.json")
+    monkeypatch.setattr(ap, "COPIES", tmp_path / "copies")
+    monkeypatch.setattr(ap, "_REMOTE", ap.re.compile(r"^file://.+$"))
+    monkeypatch.setenv("CERVER_PUSH_PROTOCOLS", "file")
+    remote, repo = tmp_path / "remote.git", tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    first = commit(repo, "a.txt")
+    git(repo, "push", "-q", str(remote), "main")
+    git(repo, "checkout", "-qb", "work")
+
+    class W:
+        pass
+    w = W()
+    w.tmp, w.remote, w.repo, w.first = tmp_path, remote, repo, first
+    w.at = lambda b="main": git(remote, "rev-parse", b)
+    w.write = lambda **more: ap.SETTINGS.write_text(json.dumps({"demo": {"folder": str(repo), "remote": f"file://{remote}", "branch": "main", **more}}))
+    w.write()
+    return w
+
+
+def test_shows_the_commits_and_pushes_only_after_that(world):
+    commit(world.repo, "b.txt")
+    sha = commit(world.repo, "c.txt")
+    seen = ap.look("demo", "work")
+    assert [c["title"] for c in seen["commits"]] == ["Add c.txt", "Add b.txt"]
+    assert (seen["sha"], seen["files"], seen["commit_count"]) == (sha, ["b.txt", "c.txt"], 2)
+    assert world.at() == world.first
+    ap.push("demo", sha, seen)
+    assert world.at() == sha
+    with pytest.raises(ap.PushRefused, match="already"):
+        ap.look("demo", "work")
+
+
+def test_a_commit_made_after_the_yes_stays_home(world):
+    sha = commit(world.repo, "b.txt")
+    seen = ap.look("demo", "work")
+    commit(world.repo, "sneaky.txt")
+    ap.push("demo", seen["sha"], seen)
+    assert world.at() == sha
+
+
+def test_nothing_in_the_agents_repository_runs(world):
+    mark = world.tmp / "ran"
+    script = f"#!/bin/sh\ntouch {mark}\n"
+    for h in ("pre-push", "reference-transaction", "post-checkout"):
+        f = world.repo / ".git" / "hooks" / h
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(script)
+        f.chmod(0o755)
+    sha = commit(world.repo, "b.txt")
+    if mark.exists():
+        mark.unlink()
+    for k, v in {"core.fsmonitor": f"touch {mark}", "core.sshCommand": f"touch {mark}", "credential.helper": f"!touch {mark}", "core.alternateRefsCommand": f"touch {mark}", "uploadpack.packObjectsHook": f"touch {mark}", "url.file:///nowhere.insteadOf": "file://", "remote.origin.url": "file:///nowhere"}.items():
+        subprocess.run(["git", "config", "--file", str(world.repo / ".git" / "config"), k, v], check=True)
+    if mark.exists():
+        mark.unlink()
+    ap.push("demo", sha, ap.look("demo", "work"))
+    assert world.at() == sha
+    assert not mark.exists()
+
+
+def test_never_over_newer_work(world):
+    commit(world.repo, "b.txt")
+    other = world.tmp / "other"
+    subprocess.run(["git", "clone", "-q", str(world.remote), str(other)], check=True)
+    newer = commit(other, "theirs.txt")
+    git(other, "push", "-q", "origin", "HEAD:main")
+    with pytest.raises(ap.PushRefused, match="newer commits"):
+        ap.look("demo", "work")
+    assert world.at() == newer
+
+
+@pytest.mark.parametrize("branch", ["", "../../config", "a..b", "-x", "x.lock", "nope", "a b", "HEAD@{1}", "x/"])
+def test_odd_branch_names(world, branch):
+    with pytest.raises(ap.PushRefused):
+        ap.look("demo", branch)
+
+
+def test_no_entry_no_push(world):
+    with pytest.raises(ap.PushRefused, match="not turned on"):
+        ap.look("another", "work")
+    ap.SETTINGS.unlink()
+    with pytest.raises(ap.PushRefused, match="not turned on"):
+        ap.look("demo", "work")
+    ap.SETTINGS.write_text("{")
+    with pytest.raises(ap.PushRefused):
+        ap.look("demo", "work")
+
+
+def test_addresses_that_run_things_are_refused():
+    for ok in ("https://github.com/me/repo.git", "git@github.com:me/repo.git"):
+        assert ap._REMOTE.match(ok)
+    for bad in ("ext::sh -c x", "file:///x", "/x", "-oProxyCommand=x", "https://a b/c", "ssh://-oProxyCommand=x/y", "http://github.com/a"):
+        assert not ap._REMOTE.match(bad)
+
+
+def test_the_owner_changed_the_settings_after_the_yes(world):
+    sha = commit(world.repo, "b.txt")
+    seen = ap.look("demo", "work")
+    world.write(release={"folder": str(world.tmp / "rel"), "run": "true"})
+    with pytest.raises(ap.PushRefused, match="changed"):
+        ap.push("demo", sha, seen)
+    assert world.at() == world.first
+
+
+def test_a_release_runs_the_approved_commit_outside_the_project(world):
+    world.write(release={"folder": str(world.repo / "rel"), "run": "true"})
+    with pytest.raises(ap.PushRefused, match="outside"):
+        ap.look("demo", "work")
+    world.write(release={"folder": str(world.tmp / "rel"), "run": "cat b.txt; cat .env"})
+    (world.repo / ".gitignore").write_text(".env\n")
+    sha = commit(world.repo, "b.txt", "one")
+    told = []
+    job = {**ap.look("demo", "work"), "project": "demo"}
+    ap.carry_out("r1", lambda i: job, lambda i, b: told.append(b))
+    assert world.at() == sha
+    assert [t["status"] for t in told] == ["releasing", "failed"]  # no .env yet
+    (world.tmp / "rel" / ".env").write_text("KEY")
+    (world.tmp / "rel" / "left.txt").write_text("old")
+    r = ap.release("demo", sha)
+    assert (r["ok"], r["output"]) == (True, "oneKEY")
+    assert not (world.tmp / "rel" / "left.txt").exists()
+
+
+def test_without_a_yes_nothing_happens(world):
+    commit(world.repo, "b.txt")
+    told = []
+
+    def no(_):
+        raise RuntimeError("HTTP 409")
+    ap.carry_out("r1", no, lambda i, b: told.append(b))
+    assert told == [] and world.at() == world.first
+
+
+def test_a_failure_is_told(world):
+    told = []
+    ap.carry_out("r1", lambda i: {"project": "demo", "sha": "0" * 40}, lambda i, b: told.append(b))
+    assert told[0]["status"] == "failed" and told[0]["pushed"] is False

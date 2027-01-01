@@ -1,0 +1,241 @@
+"""One approved push, done for an agent that has no keys.
+
+An agent in a locked session can write and commit, but it can't push: the lock
+keeps the owner's GitHub login away from it. This is the way out that stays
+closed: the agent names a branch, the owner sees the exact commits on a Cerver
+page, and after a yes the relay pushes that one commit with the owner's login.
+The agent never sees the login, and a yes is good for one commit, once.
+
+What may be pushed, and where to, is written by the owner in ~/.cerver/push.json
+(no agent can open it). No entry, no push:
+
+    {
+      "kompany": {
+        "folder": "~/Code/p_63_branch_monkey",
+        "remote": "https://github.com/me/p_63_branch_monkey.git",
+        "branch": "main",
+        "release": {"folder": "~/Releases/kompany", "run": "cd frontend && npm ci && npm run deploy"}
+      }
+    }
+
+`release` is optional: after the push, this command runs in a clean copy of the
+approved commit. It runs that commit's code as the owner, outside the lock, so
+the page says so when it asks.
+
+The repository belongs to the agent, so nothing in it is trusted:
+  - its hooks and its config never run. Git works in a copy of our own and only
+    reads the agent's objects (GIT_ALTERNATE_OBJECT_DIRECTORIES).
+  - the address comes from push.json, never from the repository.
+  - only forward: the new commit must stand on what the remote has now. Never
+    forced.
+A release folder must be outside the project, or the agent could prepare it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+HOME = Path.home()
+SETTINGS = HOME / ".cerver" / "push.json"
+COPIES = HOME / ".cerver" / "push"
+MAX_COMMITS = 50
+MAX_FILES = 200
+PUSH_TIMEOUT = 180
+RELEASE_TIMEOUT = 20 * 60
+
+_SHA = re.compile(r"^[0-9a-f]{40}$")
+_BRANCH = re.compile(r"^(?!.*(?:\.\.|//|@\{|\.lock(?:/|$)))[A-Za-z0-9_][A-Za-z0-9._/-]{0,120}(?<![./])$")
+_REMOTE = re.compile(r"^(?:https://[A-Za-z0-9.-]+/|git@[A-Za-z0-9.-]+:)[A-Za-z0-9._/-]+$")
+_busy = threading.Lock()
+
+
+class PushRefused(Exception):
+    """A reason the person and the agent may both read."""
+
+
+def _under(path: Path, parent: Path) -> bool:
+    return path == parent or parent in path.parents
+
+
+def settings(project: str) -> Dict[str, Any]:
+    """The owner's entry for a project, checked. Anything odd is a no."""
+    try:
+        everything = json.loads(SETTINGS.read_text())
+    except FileNotFoundError:
+        everything = {}
+    except (OSError, ValueError):
+        raise PushRefused("push.json on this computer can't be read.")
+    raw = everything.get(project) if isinstance(everything, dict) else None
+    if not isinstance(raw, dict):
+        raise PushRefused(f'The owner has not turned on pushing for "{project}" on this computer.')
+    remote, branch = str(raw.get("remote") or ""), str(raw.get("branch") or "main")
+    if not _REMOTE.match(remote) or ".." in remote:
+        raise PushRefused("The remote in push.json must be an https or git@ address.")
+    if not _BRANCH.match(branch):
+        raise PushRefused("The branch in push.json isn't a branch name.")
+    if not raw.get("folder"):
+        raise PushRefused("push.json names no folder for this project.")
+    folder = Path(str(raw["folder"])).expanduser().resolve()
+    out: Dict[str, Any] = {"folder": folder, "remote": remote, "branch": branch, "release": None}
+    release = raw.get("release")
+    if release is not None:
+        if not isinstance(release, dict) or not release.get("folder") or not str(release.get("run") or "").strip():
+            raise PushRefused("A release in push.json needs a folder and a command.")
+        place = Path(str(release["folder"])).expanduser().resolve()
+        if _under(place, folder) or _under(folder, place):
+            raise PushRefused("The release folder must be outside the project's folder.")
+        out["release"] = {"folder": place, "run": str(release["run"]).strip()}
+    return out
+
+
+def _git_dir(folder: Path) -> Path:
+    git = folder / ".git"
+    if not git.is_dir():
+        raise PushRefused("The project's folder isn't a git repository.")
+    return git
+
+
+def commit_of(folder: Path, branch: str) -> str:
+    """The commit a local branch points to, read as plain files: no git runs in the agent's repository."""
+    if not _BRANCH.match(branch or ""):
+        raise PushRefused("That isn't a branch name.")
+    git = _git_dir(folder)
+    found = ""
+    try:
+        found = (git / "refs" / "heads" / branch).read_text()[:64].strip()
+    except (OSError, UnicodeDecodeError):
+        try:
+            for line in (git / "packed-refs").read_text().splitlines():
+                sha, _, name = line.partition(" ")
+                if name == f"refs/heads/{branch}":
+                    found = sha
+        except (OSError, UnicodeDecodeError):
+            pass
+    if not _SHA.match(found):
+        raise PushRefused(f'There is no branch "{branch}" in this project.')
+    return found
+
+
+def _git(copy: Path, *args: str, objects: Optional[Path] = None, timeout: int = 60) -> str:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL=os.environ.get("CERVER_PUSH_PROTOCOLS", "https:ssh"))
+    if objects:
+        env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = str(objects)
+    try:
+        r = subprocess.run(["git", "-C", str(copy), "-c", "core.hooksPath=/dev/null", "-c", "core.quotePath=false", *args], env=env, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise PushRefused("Git took too long to answer.")
+    if r.returncode != 0:
+        raise subprocess.CalledProcessError(r.returncode, args, r.stdout, r.stderr)
+    return r.stdout
+
+
+def _copy_for(project: str) -> Path:
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", project)[:80]
+    copy = COPIES / f"{name}.git"
+    if not (copy / "HEAD").exists():
+        copy.mkdir(parents=True, exist_ok=True)
+        os.chmod(COPIES, 0o700)
+        subprocess.run(["git", "init", "-q", "--bare", "--template=", str(copy)], check=True, capture_output=True, timeout=30)
+    return copy
+
+
+def look(project: str, branch: str, sha: Optional[str] = None) -> Dict[str, Any]:
+    """What a push would do: the commits and files between the remote and this commit. Pushes nothing."""
+    s = settings(project)
+    sha = sha or commit_of(s["folder"], branch)
+    if not _SHA.match(sha):
+        raise PushRefused("That isn't a commit.")
+    copy, objects = _copy_for(project), _git_dir(s["folder"]) / "objects"
+    try:
+        _git(copy, "fetch", "-q", "--no-tags", s["remote"], f"+refs/heads/{s['branch']}:refs/cerver/base", timeout=PUSH_TIMEOUT)
+        base = _git(copy, "rev-parse", "refs/cerver/base").strip()
+    except subprocess.CalledProcessError:
+        raise PushRefused("This computer can't read the remote. Is its owner signed in to GitHub here?")
+    try:
+        _git(copy, "cat-file", "-e", f"{sha}^{{commit}}", objects=objects)
+    except subprocess.CalledProcessError:
+        raise PushRefused("That commit isn't in this project.")
+    if base == sha:
+        raise PushRefused(f"{s['branch']} already has this commit.")
+    try:
+        _git(copy, "merge-base", "--is-ancestor", base, sha, objects=objects)
+    except subprocess.CalledProcessError:
+        raise PushRefused(f"{s['branch']} has newer commits. Merge them into the branch first.")
+    count = int(_git(copy, "rev-list", "--count", f"{base}..{sha}", objects=objects))
+    log = _git(copy, "log", "--no-show-signature", f"-{MAX_COMMITS}", "--format=%h%x1f%s%x1e", f"{base}..{sha}", objects=objects)
+    commits = [dict(zip(("id", "title"), c.strip().split("\x1f"))) for c in log.split("\x1e") if c.strip()]
+    files = [f for f in _git(copy, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, sha, objects=objects).split("\0") if f]
+    return {
+        "sha": sha, "base": base, "branch": branch, "to": s["branch"], "remote": s["remote"],
+        "commits": commits, "commit_count": count, "files": files[:MAX_FILES], "file_count": len(files),
+        "release": s["release"]["run"] if s["release"] else None,
+    }
+
+
+def push(project: str, sha: str, expect: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Push exactly this commit. `expect`: what the owner saw; push.json must still say the same."""
+    now = look(project, "approved", sha)
+    for k in ("remote", "to", "release"):
+        if expect is not None and expect.get(k) != now[k]:
+            raise PushRefused("push.json changed after the owner said yes. Ask again.")
+    s = settings(project)
+    try:
+        _git(_copy_for(project), "push", "-q", "--no-verify", s["remote"], f"{sha}:refs/heads/{s['branch']}", objects=_git_dir(s["folder"]) / "objects", timeout=PUSH_TIMEOUT)
+    except subprocess.CalledProcessError:
+        raise PushRefused("GitHub refused the push.")
+    return now
+
+
+def release(project: str, sha: str) -> Dict[str, Any]:
+    """Run the owner's command in a clean copy of the pushed commit. The output is for the owner only."""
+    s = settings(project)
+    r = s["release"]
+    if not r:
+        raise PushRefused("push.json has no release for this project.")
+    place: Path = r["folder"]
+    try:
+        if not (place / ".git").exists():
+            place.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "-q", s["remote"], str(place)], check=True, capture_output=True, timeout=PUSH_TIMEOUT * 2)
+        _git(place, "fetch", "-q", "--no-tags", s["remote"], s["branch"], timeout=PUSH_TIMEOUT)
+        _git(place, "checkout", "-q", "--force", "--detach", sha)
+        # Ignored files stay: the owner's .env lives there.
+        _git(place, "clean", "-qfd")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise PushRefused("The release folder could not be brought to this commit.")
+    shell = os.environ.get("SHELL") or "/bin/sh"
+    try:
+        p = subprocess.run([shell, "-lc", r["run"]], cwd=place, capture_output=True, text=True, errors="replace", timeout=RELEASE_TIMEOUT)
+        return {"ok": p.returncode == 0, "exit_code": p.returncode, "output": (p.stdout + p.stderr)[-4000:]}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "exit_code": None, "output": "It took more than 20 minutes and was stopped."}
+
+
+def carry_out(request_id: str, claim: Callable[[str], Dict[str, Any]], tell: Callable[[str, Dict[str, Any]], None]) -> None:
+    """Do one approved request. What to push comes from the gateway, which gives it once and only after a yes."""
+    with _busy:
+        try:
+            job = claim(request_id)
+        except Exception:
+            return  # not approved, already done, or not for this computer
+        pushed = False
+        try:
+            push(job["project"], job["sha"], job)
+            pushed = True
+            if not job.get("release"):
+                tell(request_id, {"status": "done", "pushed": True})
+                return
+            tell(request_id, {"status": "releasing", "pushed": True})
+            r = release(job["project"], job["sha"])
+            tell(request_id, {"status": "done" if r["ok"] else "failed", "pushed": True, "released": r["ok"], "note": "" if r["ok"] else "It was pushed, but the release failed. The owner can see the output.", "output": r["output"]})
+        except PushRefused as e:
+            tell(request_id, {"status": "failed", "pushed": pushed, "note": str(e)})
+        except Exception as e:  # never leave a request hanging
+            tell(request_id, {"status": "failed", "pushed": pushed, "note": f"Something broke on the computer ({type(e).__name__})."})

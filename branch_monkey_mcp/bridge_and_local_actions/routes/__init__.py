@@ -18,6 +18,7 @@ from .config_routes import router as config_router
 from .advanced import router as advanced_router
 from .projects import router as projects_router
 from .cerver_provider import router as cerver_provider_router
+from .approved_push import router as approved_push_router
 from .logs import router as logs_router
 from .live import router as live_router
 from .p2p import router as p2p_router
@@ -42,4 +43,5 @@ main_router.include_router(config_router, prefix="/api", tags=["config"])
 main_router.include_router(advanced_router, prefix="/api/local-claude", tags=["advanced"])
 main_router.include_router(projects_router, prefix="/api/local-claude/projects", tags=["projects"])
 main_router.include_router(cerver_provider_router, prefix="/api/cerver", tags=["cerver-provider"])
+main_router.include_router(approved_push_router, prefix="/api/cerver", tags=["approved-push"])
 main_router.include_router(logs_router, prefix="/api/local-claude", tags=["logs"])
