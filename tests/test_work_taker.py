@@ -38,6 +38,7 @@ def taker(monkeypatch):
         real = httpx.AsyncClient
         monkeypatch.setattr(work.httpx, "AsyncClient", lambda **k: real(transport=httpx.MockTransport(cerver), **k))
         monkeypatch.setattr(work, "ASK_EVERY", 0.05)
+        monkeypatch.setattr(work, "STARTED", set())
         monkeypatch.setattr(work, "ASK_EVERY_WORKING", 0.03)
         monkeypatch.setattr(work, "AFTER_A_MISS", (0.01,))
         return work.WorkTaker(cerver_url="https://c", api_token="t", compute_id="mini", run=run)
