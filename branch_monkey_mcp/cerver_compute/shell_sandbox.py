@@ -18,9 +18,10 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
+import signal
 import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from ..computer_runtime import guest_fence, project_scope
 
@@ -101,6 +102,39 @@ def delete_shell_sandbox(sandbox_id: str) -> bool:
     return record is not None
 
 
+def _signal(pid: int, sig: int) -> None:
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+async def _children(pid: int) -> List[int]:
+    try:
+        p = await asyncio.create_subprocess_exec("pgrep", "-P", str(pid), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        out, _ = await p.communicate()
+    except OSError:
+        return []
+    return [int(x) for x in out.split()]
+
+
+async def _kill_all(pid: int) -> None:
+    """Stop a command and everything it started.
+
+    Killing the shell alone left its programs running, and the caller waiting
+    for them past the limit. Each one is paused before its children are looked
+    up, so it can't start another in between.
+    """
+    found, look = [], [pid]
+    while look:
+        p = look.pop()
+        _signal(p, signal.SIGSTOP)
+        found.append(p)
+        look += await _children(p)
+    for p in found:
+        _signal(p, signal.SIGKILL)
+
+
 async def run_in_shell_sandbox(
     sandbox_id: str,
     command: str,
@@ -172,8 +206,12 @@ async def run_in_shell_sandbox(
         exit_code = proc.returncode if proc.returncode is not None else 0
         timed_out = False
     except asyncio.TimeoutError:
-        proc.kill()
-        out, err = await proc.communicate()
+        await _kill_all(proc.pid)
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
+        except asyncio.TimeoutError:
+            # Something that left the command's family still holds its output.
+            out, err = b"", b""
         exit_code = 124
         timed_out = True
     finally:
