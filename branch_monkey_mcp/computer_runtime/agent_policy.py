@@ -119,7 +119,8 @@ def report() -> Dict[str, object]:
 
 
 def _project_names() -> List[str]:
-    """Names only, so the owner can tick them on cerver.ai. The folders stay here."""
+    """Names only: this report also reaches connected apps' pages. The folders go to the owner's
+    own list (cloud_projects.py)."""
     try:
         from . import project_scope
         return sorted(project_scope.projects())

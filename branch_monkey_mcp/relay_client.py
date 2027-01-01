@@ -236,6 +236,7 @@ class RelayClient:
         self._cerver_client: Optional[CerverComputeClient] = None
         self._keep_awake = KeepAwake()
         self._keep_awake_task: Optional[asyncio.Task] = None
+        self._cloud_projects_task: Optional[asyncio.Task] = None
         self._cerver_connect_transport: Optional[CerverConnectTransport] = None
         self._cerver_connect_task: Optional[asyncio.Task] = None
 
@@ -901,6 +902,7 @@ class RelayClient:
         self._update_check_task = asyncio.create_task(self._update_check_loop())
         self._infisical_refresh_task = asyncio.create_task(self._infisical_refresh_loop())
         self._keep_awake_task = asyncio.create_task(self._keep_awake_loop())
+        self._cloud_projects_task = asyncio.create_task(self._cloud_projects_loop())
 
         try:
             # Keep running until stopped
@@ -936,6 +938,8 @@ class RelayClient:
                 self._reconnect_task.cancel()
             if self._keep_awake_task:
                 self._keep_awake_task.cancel()
+            if self._cloud_projects_task:
+                self._cloud_projects_task.cancel()
             self._keep_awake.release()
 
             # Cancel all tracked fire-and-forget tasks
@@ -1465,6 +1469,47 @@ class RelayClient:
                 # without overwriting the channel's own state.
                 self._tui_update(cerver_http_error=str(e)[:80])
 
+    async def _cloud_projects_loop(self):
+        """Keep this computer's project list the same as Cerver's (cloud_projects.py).
+
+        At the start, when the file changes, and every 6 hours. A change on the
+        page doesn't wait for this: Cerver calls /api/cerver/projects/sync.
+        """
+        from .computer_runtime import cloud_projects
+
+        def post(body):
+            client = self._ensure_cerver_client()
+            if not client or not client.compute_id or not client.api_token:
+                raise RuntimeError("not connected yet")
+            r = httpx.post(
+                f"{client.cerver_url}/v2/project-folders/sync",
+                headers={"Authorization": f"Bearer {client.api_token}"},
+                json={"compute_id": client.compute_id, **body},
+                timeout=20.0,
+            )
+            r.raise_for_status()
+            return r.json()
+
+        cloud_projects.connect(post)
+        seen, due, said = None, 0.0, None
+        while self._running:
+            stamp = cloud_projects.stamp()
+            if stamp != seen or time.monotonic() >= due:
+                try:
+                    await asyncio.to_thread(cloud_projects.sync_now)
+                    seen, due, said = cloud_projects.stamp(), time.monotonic() + 6 * 3600, None
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    # An older Cerver has no list, and a cloud computer's key may not
+                    # read it: look again much later. Anything else: in a minute.
+                    status = getattr(getattr(e, "response", None), "status_code", None)
+                    seen, due = stamp, time.monotonic() + (6 * 3600 if status in (403, 404) else 60)
+                    if str(e) != said and status not in (403, 404) and str(e) != "not connected yet":
+                        said = str(e)
+                        print(f"[Cerver] Project list not synced: {e}")
+            await asyncio.sleep(10)
+
     async def _keep_awake_loop(self):
         """Hold or release the keep-awake setting (~/.cerver/awake.json), every minute."""
         while self._running:
@@ -1699,6 +1744,7 @@ class RelayClient:
         self._update_check_task = asyncio.create_task(self._update_check_loop())
         self._infisical_refresh_task = asyncio.create_task(self._infisical_refresh_loop())
         self._keep_awake_task = asyncio.create_task(self._keep_awake_loop())
+        self._cloud_projects_task = asyncio.create_task(self._cloud_projects_loop())
         # Stats loop drives the Runtime tab's "Live agents" + COMPUTE
         # rows in the TUI. Was previously only started in the full
         # connect() path, so cerver-only relays (which is the default
@@ -1733,6 +1779,8 @@ class RelayClient:
                     pass
             if self._keep_awake_task:
                 self._keep_awake_task.cancel()
+            if self._cloud_projects_task:
+                self._cloud_projects_task.cancel()
             self._keep_awake.release()
             await self._stop_cerver_connect_transport()
             await self._unregister_cerver_compute()

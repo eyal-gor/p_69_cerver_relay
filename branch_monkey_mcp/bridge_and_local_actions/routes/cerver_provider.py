@@ -249,6 +249,16 @@ async def stream_provider_session(sandbox_id: str, request: ProviderRunRequest, 
     )
 
 
+@router.post("/projects/sync")
+def sync_projects():
+    """Cerver says the owner changed the project list: fetch it now. Takes nothing from the caller."""
+    from ...computer_runtime import cloud_projects
+    try:
+        return cloud_projects.sync_now()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
 @router.get("/jobs")
 def recent_jobs(n: int = 50):
     """The jobs this computer ran for Cerver (for the app's Agents page)."""
