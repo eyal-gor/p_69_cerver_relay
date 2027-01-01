@@ -31,6 +31,10 @@ The repository belongs to the agent, so nothing in it is trusted:
   - the address comes from push.json, never from the repository.
   - only forward: the new commit must stand on what the remote has now. Never
     forced.
+When the remote is ahead, the agent can't fetch it: that needs the login too. So
+_give puts that one branch into the repository as origin/<branch>, and the agent
+can merge it and ask again. It is the only thing we ever write there, and git
+doesn't run there for it: two files and a ref, written past any link.
 A release folder must be outside every project, or an agent could prepare it.
 """
 
@@ -118,22 +122,27 @@ def _git_dir(folder: Path) -> Path:
     return git
 
 
+def _ref(git: Path, name: str) -> str:
+    """What a ref says, or nothing."""
+    try:
+        return (git / name).read_text()[:64].strip()
+    except (OSError, UnicodeDecodeError):
+        pass
+    try:
+        for line in (git / "packed-refs").read_text().splitlines():
+            sha, _, ref = line.partition(" ")
+            if ref == name:
+                return sha
+    except (OSError, UnicodeDecodeError):
+        pass
+    return ""
+
+
 def commit_of(folder: Path, branch: str) -> str:
     """The commit a local branch points to, read as plain files: no git runs in the agent's repository."""
     if not _BRANCH.match(branch or ""):
         raise PushRefused("That isn't a branch name.")
-    git = _git_dir(folder)
-    found = ""
-    try:
-        found = (git / "refs" / "heads" / branch).read_text()[:64].strip()
-    except (OSError, UnicodeDecodeError):
-        try:
-            for line in (git / "packed-refs").read_text().splitlines():
-                sha, _, name = line.partition(" ")
-                if name == f"refs/heads/{branch}":
-                    found = sha
-        except (OSError, UnicodeDecodeError):
-            pass
+    found = _ref(_git_dir(folder), f"refs/heads/{branch}")
     if not _SHA.match(found):
         raise PushRefused(f'There is no branch "{branch}" in this project.')
     return found
@@ -204,6 +213,82 @@ def _take(copy: Path, objects: Path, base: str, sha: str) -> None:
         raise PushRefused("This commit can't be read whole. Something in the project's repository is missing or damaged.")
 
 
+def _step_in(at: int, name: str, make: bool = False) -> int:
+    """Open a folder inside an open folder. Never through a link: that could lead anywhere."""
+    if make:
+        try:
+            os.mkdir(name, dir_fd=at)
+        except FileExistsError:
+            pass
+    return os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at)
+
+
+def _put(at: int, name: str, temp: str, data: bytes, mode: int) -> None:
+    """Write a file under another name, then give it its own. A link with that name is replaced, not followed."""
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=at)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.rename(temp, name, src_dir_fd=at, dst_dir_fd=at)
+    except BaseException:
+        os.unlink(temp, dir_fd=at)
+        raise
+
+
+def _give(copy: Path, folder: Path, branch: str, base: str, sha: str) -> bool:
+    """Put the remote's branch into the project's repository as origin/<branch>. False when that can't be done."""
+    opened: List[int] = []
+
+    def go(at: int, *names: str, make: bool = False) -> int:
+        for n in names:
+            at = _step_in(at, n, make)
+            opened.append(at)
+        return at
+
+    try:
+        opened.append(os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW))
+        git = go(opened[0], ".git")
+        packs = go(git, "objects", "pack")
+        # What both have needn't be sent. Only a hint: a wrong one harms nobody but that repository.
+        have = {_ref(folder / ".git", f"refs/remotes/origin/{branch}")}
+        if base in have:
+            return True
+        try:
+            have.add(_git(copy, "merge-base", base, sha, objects=folder / ".git" / "objects").strip())
+        except subprocess.CalledProcessError:
+            pass
+        known = []
+        for h in have:
+            try:
+                _git(copy, "cat-file", "-e", f"{h}^{{commit}}")
+                known.append(f"^{h}")
+            except subprocess.CalledProcessError:
+                pass
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        with tempfile.TemporaryDirectory(dir=COPIES) as place:
+            subprocess.run(["git", "-C", str(copy), "pack-objects", "-q", "--revs", str(Path(place) / "pack")], env=env, input="\n".join([base, *known, ""]).encode(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=PUSH_TIMEOUT)
+            # The .idx last: with it, git starts to use the pack.
+            for f in sorted(Path(place).glob("pack-*.pack")) + sorted(Path(place).glob("pack-*.idx")):
+                _put(packs, f.name, f"tmp_cerver_{os.urandom(8).hex()}", f.read_bytes(), 0o444)
+        *above, name = branch.split("/")
+        refs = go(git, "refs", "remotes", "origin", *above, make=True)
+        # <ref>.lock is how git itself keeps two writers apart.
+        _put(refs, name, f"{name}.lock", f"{base}\n".encode(), 0o644)
+        return True
+    except (OSError, PushRefused, subprocess.SubprocessError):
+        return False
+    finally:
+        for fd in opened:
+            os.close(fd)
+
+
+def _behind(s: Dict[str, Any], copy: Path, base: str, sha: str) -> PushRefused:
+    to = s["branch"]
+    if _give(copy, s["folder"], to, base, sha):
+        return PushRefused(f"{to} has newer commits. They are in this project now, as origin/{to}: merge origin/{to} into the branch and ask again.")
+    return PushRefused(f"{to} has newer commits. Merge them into the branch first.")
+
+
 def look(project: str, branch: str, sha: Optional[str] = None) -> Dict[str, Any]:
     """What a push would do: the commits and files between the remote and this commit. Pushes nothing."""
     s = settings(project)
@@ -225,13 +310,13 @@ def look(project: str, branch: str, sha: Optional[str] = None) -> Dict[str, Any]
     try:
         _git(copy, "merge-base", "--is-ancestor", base, sha, objects=objects)
     except subprocess.CalledProcessError:
-        raise PushRefused(f"{s['branch']} has newer commits. Merge them into the branch first.")
+        raise _behind(s, copy, base, sha)
     _take(copy, objects, base, sha)
     # A faked history could have passed the check above.
     try:
         _git(copy, "merge-base", "--is-ancestor", base, sha)
     except subprocess.CalledProcessError:
-        raise PushRefused(f"{s['branch']} has newer commits. Merge them into the branch first.")
+        raise _behind(s, copy, base, sha)
     count = int(_git(copy, "rev-list", "--count", f"{base}..{sha}"))
     # NUL is the one character a title can't hold.
     log = _git(copy, "log", "--no-show-signature", f"-{MAX_COMMITS}", "--format=%h%x00%s%x00", f"{base}..{sha}").split("\0")

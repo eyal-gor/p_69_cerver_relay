@@ -130,6 +130,113 @@ def test_never_over_newer_work(world):
     assert world.at() == newer
 
 
+def _ahead(world, name="theirs.txt"):
+    """Somebody else pushes to main."""
+    other = world.tmp / "other"
+    if not other.exists():
+        subprocess.run(["git", "clone", "-q", str(world.remote), str(other)], check=True)
+    sha = commit(other, name)
+    git(other, "push", "-q", "origin", "HEAD:main")
+    return sha
+
+
+def _everything(repo):
+    return {str(f.relative_to(repo)): (f.read_bytes(), f.is_symlink()) for f in sorted(repo.rglob("*")) if f.is_file() and "objects" not in f.parts}
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_the_newest_main_comes_to_the_agent_and_it_can_ask_again(world, packed):
+    git(world.repo, "update-ref", "refs/remotes/origin/main", world.first)
+    if packed:
+        git(world.repo, "pack-refs", "--all")
+    mine = commit(world.repo, "b.txt")
+    _ahead(world)
+    newer = _ahead(world, "more.txt")
+    before = _everything(world.repo)
+    with pytest.raises(ap.PushRefused, match="merge origin/main into the branch and ask again"):
+        ap.look("demo", "work")
+    after = _everything(world.repo)
+    assert {k for k in after if after[k] != before.get(k)} == {".git/refs/remotes/origin/main"} and set(before) <= set(after)
+    assert git(world.repo, "rev-parse", "origin/main") == newer and git(world.repo, "rev-parse", "work") == mine
+    assert world.at() == newer  # nothing was pushed
+    git(world.repo, "fsck", "--full", "--strict")
+    git(world.repo, "merge", "-q", "--no-edit", "origin/main")
+    seen = ap.look("demo", "work")
+    assert "b.txt" in seen["files"] and "more.txt" not in seen["files"]
+    ap.push("demo", seen["sha"], seen)
+    assert world.at() == seen["sha"]
+
+
+def test_only_the_listed_branch_of_the_listed_project_comes(world):
+    world.write()
+    commit(world.repo, "b.txt")
+    _ahead(world)
+    git(world.tmp / "other", "push", "-q", "origin", "HEAD:secret-plan")
+    with pytest.raises(ap.PushRefused, match="origin/main"):
+        ap.look("demo", "work")
+    assert git(world.repo, "for-each-ref", "--format=%(refname)", "refs/remotes") == "refs/remotes/origin/main"
+    with pytest.raises(ap.PushRefused, match="not turned on"):
+        ap.look("another", "work")
+
+
+def test_a_branch_with_a_slash(world):
+    git(world.remote, "branch", "release/next", "main")
+    world.write(branch="release/next")
+    commit(world.repo, "b.txt")
+    _ahead(world)
+    git(world.tmp / "other", "push", "-q", "origin", "HEAD:release/next")
+    with pytest.raises(ap.PushRefused, match="origin/release/next"):
+        ap.look("demo", "work")
+    assert git(world.repo, "rev-parse", "origin/release/next") == world.at("release/next")
+
+
+def test_giving_main_runs_nothing_of_the_agents(world):
+    mark = world.tmp / "ran"
+    commit(world.repo, "b.txt")
+    _ahead(world)
+    for h in ("reference-transaction", "post-merge", "post-checkout"):
+        f = world.repo / ".git" / "hooks" / h
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(f"#!/bin/sh\ntouch {mark}\n")
+        f.chmod(0o755)
+    for k in ("core.fsmonitor", "core.sshCommand", "credential.helper", "core.alternateRefsCommand", "uploadpack.packObjectsHook"):
+        subprocess.run(["git", "config", "--file", str(world.repo / ".git" / "config"), k, f"!touch {mark}" if "helper" in k else f"touch {mark}"], check=True)
+    with pytest.raises(ap.PushRefused, match="origin/main"):
+        ap.look("demo", "work")
+    assert not mark.exists()
+
+
+@pytest.mark.parametrize("link", [".git/refs/remotes/origin/main", ".git/refs/remotes/origin/main.lock", ".git/refs/remotes/origin", ".git/refs/remotes", ".git/refs", ".git/objects/pack", ".git"])
+def test_a_link_never_leads_out_of_the_project(world, link):
+    commit(world.repo, "b.txt")
+    _ahead(world)
+    at, out = world.repo / link, world.tmp / "outside"
+    at.parent.mkdir(parents=True, exist_ok=True)
+    if link.endswith(("main", ".lock")):
+        out.write_text("mine")
+    elif at.exists():
+        at.rename(out)
+    else:
+        out.mkdir()
+    at.symlink_to(out)
+    files = lambda: {str(f): f.read_bytes() for f in ([out] if out.is_file() else out.rglob("*")) if f.is_file()}
+    before = files()
+    with pytest.raises(ap.PushRefused):
+        ap.look("demo", "work")
+    assert files() == before
+
+
+def test_another_git_is_writing_there(world):
+    commit(world.repo, "b.txt")
+    _ahead(world)
+    lock = world.repo / ".git/refs/remotes/origin/main.lock"
+    lock.parent.mkdir(parents=True)
+    lock.write_text("")
+    with pytest.raises(ap.PushRefused, match="Merge them into the branch first"):
+        ap.look("demo", "work")
+    assert lock.exists() and not (lock.parent / "main").exists()
+
+
 @pytest.mark.parametrize("branch", ["", "../../config", "a..b", "-x", "x.lock", "nope", "a b", "HEAD@{1}", "x/"])
 def test_odd_branch_names(world, branch):
     with pytest.raises(ap.PushRefused):
