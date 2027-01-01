@@ -22,6 +22,22 @@ What may be pushed, and where to, is written by the owner in ~/.cerver/push.json
 approved commit. It runs that commit's code as the owner, outside the lock, so
 the page says so when it asks.
 
+A project with more than one repository has an entry for each, under a name of
+its own. `project` says whose it is: who may ask for that project may ask for
+this, and its folder must be one of that project's folders.
+
+      "cerver-relay": {
+        "project": "cerver",
+        "folder": "~/Code/p_69_cerver_relay",
+        "remote": "https://github.com/me/p_69_cerver_relay.git",
+        "branch": "pull-queue",
+        "release": {"install": "~/.cerver/relay-install/install.py"}
+      }
+
+`install` is for the relay itself, which can't wait for its own restart. After
+the push the owner's script gets the commit and the request's ticket, and the
+rest is its work: it runs apart from the relay and reports how it went.
+
 The repository belongs to the agent, so nothing in it is trusted:
   - its hooks and its config never run. Git works in a copy of our own.
   - its objects are not believed. Git shows an object without checking that it
@@ -40,8 +56,10 @@ A release folder must be outside every project, or an agent could prepare it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import stat
 import re
 import shlex
 import shutil
@@ -60,6 +78,8 @@ MAX_COMMITS = 50
 MAX_FILES = 200
 PUSH_TIMEOUT = 180
 RELEASE_TIMEOUT = 20 * 60
+# The approval page knows a new relay by these words (apps.html).
+NEW_RELAY = "Install this commit as the Cerver relay with "
 
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _BRANCH = re.compile(r"^(?!.*(?:\.\.|//|@\{|\.lock(?:/|$)))[A-Za-z0-9_][A-Za-z0-9._/-]{0,120}(?<![./])$")
@@ -84,16 +104,46 @@ def _agent_folders() -> List[Path]:
     return [Path(f).expanduser().resolve() for f in [*listed, agent_policy.WORK_ROOT]]
 
 
-def settings(project: str) -> Dict[str, Any]:
-    """The owner's entry for a project, checked. Anything odd is a no."""
+def _everything() -> Dict[str, Any]:
     try:
-        everything = json.loads(SETTINGS.read_text())
+        d = json.loads(SETTINGS.read_text())
     except FileNotFoundError:
-        everything = {}
+        return {}
     except (OSError, ValueError):
         raise PushRefused("push.json on this computer can't be read.")
-    raw = everything.get(project) if isinstance(everything, dict) else None
+    return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+
+
+def names() -> Dict[str, str]:
+    """The entries that belong to a project with another name: {"cerver-relay": "cerver"}. For Cerver, which decides who may ask."""
+    try:
+        return {k: v["project"] for k, v in _everything().items() if isinstance(v.get("project"), str) and v["project"] not in ("", k)}
+    except PushRefused:
+        return {}
+
+
+def _install_script(path: str, folders: List[Path]) -> Dict[str, Any]:
+    """The owner's own script, where no agent can prepare it."""
+    place = Path(path).expanduser()
+    try:
+        ours = all(q.stat().st_uid == os.getuid() and not q.stat().st_mode & 0o022 for q in (place, place.parent))
+        if place != place.resolve() or not stat.S_ISREG(place.stat().st_mode) or not ours or any(_under(place, f) for f in folders):
+            raise PushRefused("The install script must be the owner's own file, outside the folders agents work in.")
+        seal = hashlib.sha256(place.read_bytes()).hexdigest()[:12]
+    except OSError:
+        raise PushRefused("The install script in push.json can't be read.")
+    # With its seal: a script that changed after the yes is another release.
+    return {"install": place, "run": f"{NEW_RELAY}{place} ({seal})"}
+
+
+def settings(project: str) -> Dict[str, Any]:
+    """The owner's entry for a project, checked. Anything odd is a no."""
+    everything = _everything()
+    raw = everything.get(project)
     if not isinstance(raw, dict):
+        more = sorted(k for k, of in names().items() if of == project)
+        if more:
+            raise PushRefused(f'"{project}" has more than one repository here. Ask again with the name of the one you mean: {", ".join(more)}.')
         raise PushRefused(f'The owner has not turned on pushing for "{project}" on this computer.')
     remote, branch = str(raw.get("remote") or ""), str(raw.get("branch") or "main")
     if not _REMOTE.match(remote) or ".." in remote:
@@ -103,9 +153,19 @@ def settings(project: str) -> Dict[str, Any]:
     if not raw.get("folder"):
         raise PushRefused("push.json names no folder for this project.")
     folder = Path(str(raw["folder"])).expanduser().resolve()
+    of = raw.get("project", project)
+    if of != project:
+        try:
+            his = project_scope.projects().get(of) if isinstance(of, str) else None
+        except PermissionError as e:
+            raise PushRefused("The project list on this computer can't be read.") from e
+        if folder not in [Path(f).expanduser().resolve() for f in his or []]:
+            raise PushRefused("The folder in push.json isn't one of the project's own.")
     out: Dict[str, Any] = {"folder": folder, "remote": remote, "branch": branch, "release": None}
     release = raw.get("release")
-    if release is not None:
+    if isinstance(release, dict) and "install" in release:
+        out["release"] = _install_script(str(release["install"]), [folder, *_agent_folders()])
+    elif release is not None:
         if not isinstance(release, dict) or not release.get("folder") or not str(release.get("run") or "").strip():
             raise PushRefused("A release in push.json needs a folder and a command.")
         place = Path(str(release["folder"])).expanduser().resolve()
@@ -347,7 +407,7 @@ def release(project: str, sha: str) -> Dict[str, Any]:
     """Run the owner's command in a clean copy of the pushed commit. The output is for the owner only."""
     s = settings(project)
     r = s["release"]
-    if not r:
+    if not r or "folder" not in r:
         raise PushRefused("push.json has no release for this project.")
     place: Path = r["folder"]
     try:
@@ -368,7 +428,23 @@ def release(project: str, sha: str) -> Dict[str, Any]:
         return {"ok": False, "exit_code": None, "output": "It took more than 20 minutes and was stopped."}
 
 
-def carry_out(request_id: str, claim: Callable[[str], Dict[str, Any]], tell: Callable[[str, Dict[str, Any]], None]) -> None:
+def _hand_over(project: str, sha: str, request_id: str, ticket: str, run: str) -> None:
+    """Give the commit to the owner's install script. It goes on by itself, in launchd, and reports with the ticket."""
+    r = settings(project)["release"]
+    if not r or "install" not in r or r["run"] != run:
+        raise PushRefused("It was pushed, but push.json or the install script changed after the owner said yes. Nothing was installed.")
+    job = {"request_id": request_id, "ticket": ticket, "sha": sha, "copy": str(_copy_for(project))}
+    env = {k: v for k, v in os.environ.items() if k in ("HOME", "PATH", "USER", "LOGNAME", "TMPDIR")}
+    try:
+        p = subprocess.run(["/usr/bin/python3", "-I", str(r["install"]), "start"], input=json.dumps(job), env=env, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        raise PushRefused("It was pushed, but the install could not be started. The old relay still runs.")
+    if p.returncode != 0:
+        why = (p.stdout.strip().splitlines() or ["The install could not be started."])[-1]
+        raise PushRefused(f"It was pushed, but not installed. {why[:200]}")
+
+
+def carry_out(request_id: str, claim: Callable[[str], Dict[str, Any]], tell: Callable[[str, Dict[str, Any]], None], ticket: str = "") -> None:
     """Do one approved request. What to push comes from the gateway, which gives it once and only after a yes."""
     with _busy:
         try:
@@ -383,9 +459,12 @@ def carry_out(request_id: str, claim: Callable[[str], Dict[str, Any]], tell: Cal
                 tell(request_id, {"status": "done", "pushed": True})
                 return
             tell(request_id, {"status": "releasing", "pushed": True})
+            if str(job["release"]).startswith(NEW_RELAY):
+                _hand_over(job["project"], job["sha"], request_id, ticket, job["release"])
+                return  # the last word is the script's
             r = release(job["project"], job["sha"])
             tell(request_id, {"status": "done" if r["ok"] else "failed", "pushed": True, "released": r["ok"], "note": "" if r["ok"] else "It was pushed, but the release failed. The owner can see the output.", "output": r["output"]})
         except PushRefused as e:
-            tell(request_id, {"status": "failed", "pushed": pushed, "note": str(e)})
+            tell(request_id, {"status": "failed", "pushed": pushed, **({"released": False} if pushed else {}), "note": str(e)})
         except Exception as e:  # never leave a request hanging
             tell(request_id, {"status": "failed", "pushed": pushed, "note": f"Something broke on the computer ({type(e).__name__})."})

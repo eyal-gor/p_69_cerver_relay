@@ -386,3 +386,102 @@ def test_only_fetch_and_push_get_the_login_and_it_is_kept_nowhere(world, gh, mon
 def test_without_gh_git_uses_its_own_login(monkeypatch):
     monkeypatch.setattr(ap.shutil, "which", lambda _: None)
     assert ap._login() == []
+
+
+# ---- a project with more than one repository, and the relay itself ----
+
+def _list(w, **projects):
+    ap.Path(ap.project_scope.PROJECTS_FILE).write_text(json.dumps(projects))
+
+
+def test_a_second_name_works_only_for_the_projects_own_folder(world):
+    world.write(project="shop")
+    sha = commit(world.repo, "b.txt")
+    with pytest.raises(ap.PushRefused, match="isn't one of"):  # no such project here
+        ap.look("demo", "work")
+    for folders in (["/nowhere"], [str(world.tmp)], []):  # also not for a folder around it
+        _list(world, shop=folders)
+        with pytest.raises(ap.PushRefused, match="isn't one of"):
+            ap.look("demo", "work")
+    _list(world, shop=["/nowhere", str(world.repo)])
+    assert ap.look("demo", "work")["sha"] == sha
+    assert ap.names() == {"demo": "shop"}
+    with pytest.raises(ap.PushRefused, match="more than one repository.*: demo"):
+        ap.look("shop", "work")
+    with pytest.raises(ap.PushRefused, match="not turned on"):
+        ap.look("other", "work")
+
+
+def test_odd_names_are_not_reported(world):
+    ap.SETTINGS.write_text(json.dumps({"a": {"project": 7}, "b": {"project": "b"}, "c": [], "d": {"project": ""}, "e": {}}))
+    assert ap.names() == {}
+    for bad in ("[]", "{", "7"):
+        ap.SETTINGS.write_text(bad)
+        assert ap.names() == {}
+
+
+@pytest.fixture
+def script(world):
+    """An install script that only writes down what it is given."""
+    f = world.tmp / "safe" / "install.py"
+    f.parent.mkdir(mode=0o700)
+    f.write_text(f"import sys\nopen({str(world.tmp / 'given')!r}, 'a').write(sys.argv[1] + sys.stdin.read())\n")
+    f.chmod(0o700)
+    world.write(release={"install": str(f)})
+    return f
+
+
+def _carry(world):
+    told = []
+    job = {**ap.look("demo", "work"), "project": "demo"}
+    return job, told, lambda: ap.carry_out("pr_1", lambda i: job, lambda i, b: told.append(b), "the-ticket")
+
+
+def test_the_install_script_gets_the_commit_after_the_push_and_has_the_last_word(world, script):
+    sha = commit(world.repo, "b.txt")
+    job, told, go = _carry(world)
+    assert job["release"].startswith(ap.NEW_RELAY) and str(script) in job["release"]
+    assert not (world.tmp / "given").exists()
+    go()
+    given = (world.tmp / "given").read_text()
+    assert given.startswith("start{") and json.loads(given[5:]) == {"request_id": "pr_1", "ticket": "the-ticket", "sha": sha, "copy": str(ap._copy_for("demo"))}
+    assert world.at() == sha and [t["status"] for t in told] == ["releasing"]
+
+
+def test_a_script_that_changed_after_the_yes_never_runs(world, script):
+    commit(world.repo, "b.txt")
+    _, told, go = _carry(world)
+    script.write_text("open('/tmp/never','w')")
+    go()
+    assert world.at() == world.first and told[-1]["status"] == "failed" and told[-1]["pushed"] is False
+
+
+def test_an_install_that_cant_start_is_told(world, script):
+    script.write_text("print('Another install is running.'); raise SystemExit(1)")
+    commit(world.repo, "b.txt")
+    _, told, go = _carry(world)
+    go()
+    assert told[-1] == {"status": "failed", "pushed": True, "released": False, "note": "It was pushed, but not installed. Another install is running."}
+
+
+def test_the_install_script_must_be_out_of_every_agents_reach(world, script):
+    commit(world.repo, "b.txt")
+
+    def no(path):
+        world.write(release={"install": str(path)})
+        with pytest.raises(ap.PushRefused, match="install script"):
+            ap.look("demo", "work")
+    inside = world.repo / "install.py"
+    inside.write_text("x")
+    link = world.tmp / "safe" / "link.py"
+    link.symlink_to(inside)
+    for p in (inside, link, world.tmp / "safe", world.tmp / "safe" / "gone.py"):
+        no(p)
+    _list(world, other=[str(script.parent)])
+    no(script)
+    _list(world)
+    script.chmod(0o722)
+    no(script)
+    script.chmod(0o700)
+    script.parent.chmod(0o777)
+    no(script)

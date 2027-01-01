@@ -112,10 +112,17 @@ def report() -> Dict[str, object]:
         "start_folder": _start_folder(p),
         "enforced_by": why if ok else None,
         "projects": _project_names(),
+        # Names an app may ask a push for, and the project each belongs to.
+        "pushes": _push_names(),
     }
     if "problem" in p:
         out["problem"] = p["problem"]
     return out
+
+
+def _push_names() -> Dict[str, str]:
+    from . import approved_push
+    return approved_push.names()
 
 
 def _project_names() -> List[str]:

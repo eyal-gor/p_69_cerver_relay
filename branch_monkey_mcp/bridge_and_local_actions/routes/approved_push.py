@@ -62,7 +62,7 @@ def run(r: RunRequest):
     """Starts an approved push. Calling this proves nothing: what to push, and the yes, are fetched from the gateway."""
     threading.Thread(
         target=approved_push.carry_out,
-        args=(r.request_id, lambda i: _gateway("claim", i, {"ticket": r.ticket}), lambda i, b: _tell(i, {**b, "ticket": r.ticket})),
+        args=(r.request_id, lambda i: _gateway("claim", i, {"ticket": r.ticket}), lambda i, b: _tell(i, {**b, "ticket": r.ticket}), r.ticket),
         daemon=True,
     ).start()
     return {"started": True}
