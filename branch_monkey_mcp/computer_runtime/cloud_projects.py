@@ -14,6 +14,8 @@ A folder that comes from Cerver is checked here before it counts:
   - it isn't the home folder itself, the Library, or anything hidden (keys,
     logins and Cerver's own settings live in hidden folders)
   - it isn't a folder the owner blocked on this computer
+  - it isn't inside another listed folder, or around one: an agent working in
+    the outer one could swap the inner one for a link to somewhere else
 One that fails is not opened; the page says why. The owner can still list such
 a folder by hand, in the file on this computer.
 """
@@ -93,14 +95,33 @@ def refuse(folder: str, blocked: Optional[List[str]] = None) -> Optional[str]:
         if any(x.startswith(".") for x in parts) or parts[0].lower() == "library":
             return "It is a hidden or system folder."
     for b in agent_policy.blocked_paths() if blocked is None else blocked:
-        if project_scope._inside(real, b) or project_scope._inside(b, real):
+        if _touch(real, b):
             return "You blocked this folder, or one inside it, on this computer."
+    return None
+
+
+def _touch(a: str, b: str) -> bool:
+    """The same folder, or one inside the other. A Mac reads Taxes and taxes as one name."""
+    a, b = a.casefold(), b.casefold()
+    return project_scope._inside(a, b) or project_scope._inside(b, a)
+
+
+def _nested(folder: str, listed: List[str]) -> Optional[str]:
+    real = project_scope._real(folder)
+    for other in listed:
+        o = project_scope._real(other)
+        if o.casefold() != real.casefold() and _touch(real, o):
+            return f"It is inside {short(other)}, or around it. Two listed folders can't hold each other."
     return None
 
 
 def merge(raw: Dict[str, Any], cloud: Listed) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """The file's new content, and the projects that were not taken over, with why."""
     out, refused = {}, {}
+    # A project that isn't taken over keeps its old folders, so those count too.
+    here = {short(f) for v in raw.values() for f in ([v] if isinstance(v, str) else v or [])}
+    every = [f for v in cloud.values() for f in v if f in here or not refuse(f)]
+    every += [f for k, v in raw.items() if k in cloud for f in ([v] if isinstance(v, str) else v or []) if short(f) not in cloud[k]]
     for name, v in raw.items():
         if name in cloud:
             out[name] = v
@@ -108,7 +129,8 @@ def merge(raw: Dict[str, Any], cloud: Listed) -> Tuple[Dict[str, Any], Dict[str,
         mine = [short(x) for x in ([raw[name]] if isinstance(raw.get(name), str) else raw.get(name) or [])]
         if name in raw and mine == folders:
             continue  # as the owner wrote it
-        why = next((f"{f}: {w}" for f in folders if f not in mine for w in [refuse(f)] if w), None)
+        others = [f for f in every if short(f) not in mine or short(f) in folders]
+        why = next((f"{f}: {w}" for f in folders if f not in mine for w in [refuse(f) or _nested(f, others)] if w), None)
         if why or not folders:
             refused[name] = why or "It has no folders."
         else:
@@ -153,6 +175,10 @@ def sync(post: Post, look: Callable[[Listed], Tuple[Dict[str, str], List[Dict[st
             send = changes(now, base if before is not None else {})
             git, found = look(now)
             got = post({"changes": send, "git": git, "found": found, "has": now})
+            if got.get("version") == 1 and now and send != now:
+                # Cerver had nothing for this computer: a new id, or a lost record.
+                # Its empty list means "never heard", not "remove everything".
+                got = post({"changes": dict(now), "git": git, "found": found, "has": now})
             cloud = got.get("projects")
             if not isinstance(cloud, dict) or not all(isinstance(v, list) and all(isinstance(f, str) for f in v) for v in cloud.values()):
                 raise ValueError("Cerver sent no project list")

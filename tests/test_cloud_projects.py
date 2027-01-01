@@ -14,9 +14,11 @@ class Cloud:
 
     def __init__(self, **projects):
         self.projects, self.refused, self.posts, self.during = projects, {}, [], None
+        self.version = 1 if projects else 0
 
     def __call__(self, body):
         self.posts.append(body)
+        self.version += 1
         for k, v in body["changes"].items():
             self.projects.pop(k, None) if v is None else self.projects.__setitem__(k, v)
             self.refused.pop(k, None)
@@ -25,7 +27,7 @@ class Cloud:
         self.has = body["has"]
         if self.during:
             self.during()
-        return {"projects": dict(self.projects), "refused": dict(self.refused)}
+        return {"projects": dict(self.projects), "refused": dict(self.refused), "version": self.version}
 
 
 @pytest.fixture
@@ -173,3 +175,40 @@ def test_the_files_are_only_the_owners(home):
     sync(Cloud(shop=["~/Code/shop"]))
     for f in (project_scope.PROJECTS_FILE, cp.SYNCED_FILE):
         assert os.stat(f).st_mode & 0o077 == 0
+
+
+def test_when_cerver_has_lost_the_list_it_gets_it_back(home):
+    """A lost record, or a new computer id. It must never empty the file."""
+    put({"shop": "~/Code/shop", "blog": "~/Code/blog"})
+    sync(Cloud())
+    new = Cloud()
+    sync(new)
+    assert have() == {"shop": "~/Code/shop", "blog": "~/Code/blog"}
+    assert set(new.projects) == {"shop", "blog"}
+    new.projects.clear()  # the owner removed them on the page: that does count
+    sync(new)
+    assert have() == {}
+
+
+def test_a_blocked_folder_in_other_letters_is_still_blocked(home):
+    (home / "Code/blog/taxes").mkdir()
+    for f in ("~/Code/blog/TAXES", "~/CODE/Blog/taxes"):
+        assert cp.refuse(f, [str((home / "Code/blog/taxes").resolve())])
+
+
+def test_a_folder_inside_another_is_refused_because_an_agent_could_swap_it(home):
+    (home / "Code/shop/sub").mkdir()
+    put({"shop": "~/Code/shop"})
+    c = Cloud()
+    sync(c)
+    c.projects["inner"] = ["~/Code/shop/sub"]
+    assert "inner" in sync(c)["refused"] and "inner" not in have()
+    c.projects["inner"] = ["~/Code"]
+    assert "inner" in sync(c)["refused"] and "inner" not in have()
+    c.projects["inner"] = ["~/Code/shop"]  # the very same folder can be in two projects
+    assert sync(c)["refused"] == {} and have()["inner"] == ["~/Code/shop"]
+    del c.projects["inner"]
+    c.projects["shop"] = ["~/Code/shop", "~/Code/shop/sub"]
+    assert "shop" in sync(c)["refused"] and have() == {"shop": "~/Code/shop"}
+    c.projects["shop"] = ["~/Code/shop/sub"]  # moved there: nothing is around it any more
+    assert sync(c)["refused"] == {} and have() == {"shop": ["~/Code/shop/sub"]}
