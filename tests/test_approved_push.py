@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import zlib
 
 import pytest
 
@@ -23,6 +24,7 @@ def commit(repo, name, text="x"):
 def world(tmp_path, monkeypatch):
     monkeypatch.setattr(ap, "SETTINGS", tmp_path / "push.json")
     monkeypatch.setattr(ap, "COPIES", tmp_path / "copies")
+    monkeypatch.setattr(ap.project_scope, "PROJECTS_FILE", str(tmp_path / "projects.json"))
     monkeypatch.setattr(ap, "_REMOTE", ap.re.compile(r"^file://.+$"))
     monkeypatch.setenv("CERVER_PUSH_PROTOCOLS", "file")
     remote, repo = tmp_path / "remote.git", tmp_path / "repo"
@@ -83,6 +85,40 @@ def test_nothing_in_the_agents_repository_runs(world):
     assert not mark.exists()
 
 
+def _fake(repo, sha, kind, change):
+    """Other contents under this object's name, as an agent could write them."""
+    f = repo / ".git" / "objects" / sha[:2] / sha[2:]
+    real = f.read_bytes()
+    body = change(zlib.decompress(real).split(b"\0", 1)[1])
+    f.chmod(0o644)
+    f.write_bytes(zlib.compress(b"%s %d\0" % (kind, len(body)) + body))
+
+
+@pytest.mark.parametrize("what", ["title", "older title", "file list", "file"])
+def test_the_agent_cant_show_one_thing_and_push_another(world, what):
+    (world.repo / "ok.txt").write_text("x")
+    evil = commit(world.repo, "evil.txt", "evil")
+    if what == "older title":
+        commit(world.repo, "c.txt")
+    if what.endswith("title"):
+        _fake(world.repo, evil, b"commit", lambda b: b.replace(b"Add evil.txt", b"Fix a typo.."))
+    elif what == "file list":
+        entry = b"100644 evil.txt\0"
+        _fake(world.repo, git(world.repo, "rev-parse", "HEAD^{tree}"), b"tree", lambda b: b[:b.index(entry)] + b[b.index(entry) + len(entry) + 20:])
+    else:
+        _fake(world.repo, git(world.repo, "rev-parse", "HEAD:evil.txt"), b"blob", lambda b: b"good")
+    with pytest.raises(ap.PushRefused):
+        ap.look("demo", "work")
+    assert world.at() == world.first
+
+
+def test_a_title_cant_add_lines_of_its_own(world):
+    (world.repo / "b.txt").write_text("x")
+    git(world.repo, "add", "-A")
+    git(world.repo, "commit", "-qm", "One\x1eabc1234\x1fTwo")
+    assert len(ap.look("demo", "work")["commits"]) == 1
+
+
 def test_never_over_newer_work(world):
     commit(world.repo, "b.txt")
     other = world.tmp / "other"
@@ -131,6 +167,11 @@ def test_a_release_runs_the_approved_commit_outside_the_project(world):
     world.write(release={"folder": str(world.repo / "rel"), "run": "true"})
     with pytest.raises(ap.PushRefused, match="outside"):
         ap.look("demo", "work")
+    ap.Path(ap.project_scope.PROJECTS_FILE).write_text(json.dumps({"other": str(world.tmp / "rel")}))
+    world.write(release={"folder": str(world.tmp / "rel" / "x"), "run": "true"})
+    with pytest.raises(ap.PushRefused, match="outside"):  # another project's agents could prepare it
+        ap.look("demo", "work")
+    ap.Path(ap.project_scope.PROJECTS_FILE).unlink()
     world.write(release={"folder": str(world.tmp / "rel"), "run": "cat b.txt; cat .env"})
     (world.repo / ".gitignore").write_text(".env\n")
     sha = commit(world.repo, "b.txt", "one")
@@ -160,3 +201,22 @@ def test_a_failure_is_told(world):
     told = []
     ap.carry_out("r1", lambda i: {"project": "demo", "sha": "0" * 40}, lambda i, b: told.append(b))
     assert told[0]["status"] == "failed" and told[0]["pushed"] is False
+
+
+def test_the_ticket_goes_back_and_a_lost_report_is_sent_again(monkeypatch):
+    from branch_monkey_mcp.bridge_and_local_actions.routes import approved_push as routes
+    sent, done = [], routes.threading.Event()
+
+    def gateway(action, request_id, body):
+        sent.append((action, request_id, body))
+        if action == "result" and len(sent) == 2:
+            raise OSError("line down")
+        if action == "result":
+            done.set()
+        return {"project": "demo", "sha": "0" * 40}
+    monkeypatch.setattr(routes, "_gateway", gateway)
+    monkeypatch.setattr(routes.time, "sleep", lambda s: None)
+    assert routes.run(routes.RunRequest(request_id="pr_1", ticket="t")) == {"started": True}
+    assert done.wait(10)
+    assert sent[0] == ("claim", "pr_1", {"ticket": "t"})
+    assert [s[0] for s in sent[1:]] == ["result", "result"] and sent[2][2]["ticket"] == "t" and sent[2][2]["status"] == "failed"

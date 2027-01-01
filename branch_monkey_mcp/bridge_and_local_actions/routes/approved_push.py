@@ -2,6 +2,7 @@
 
 import os
 import threading
+import time
 from typing import Any, Dict
 from urllib.parse import quote
 
@@ -22,6 +23,8 @@ class LookRequest(BaseModel):
 
 class RunRequest(BaseModel):
     request_id: str
+    # Sent to this computer only. Without it the gateway gives nothing.
+    ticket: str = ""
 
 
 @router.post("/push/look")
@@ -39,12 +42,27 @@ def _gateway(action: str, request_id: str, body: Dict[str, Any]) -> Dict[str, An
     return res.json()
 
 
+def _tell(request_id: str, body: Dict[str, Any], tries: int = 4) -> None:
+    """Report, and try again when the line is down. Never raises: a lost report must not stop or repeat the work."""
+    for n in range(tries):
+        try:
+            _gateway("result", request_id, body)
+            return
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code < 500:
+                return
+        except Exception:
+            pass
+        if n < tries - 1:
+            time.sleep(2 ** n)
+
+
 @router.post("/push/run")
 def run(r: RunRequest):
     """Starts an approved push. Calling this proves nothing: what to push, and the yes, are fetched from the gateway."""
     threading.Thread(
         target=approved_push.carry_out,
-        args=(r.request_id, lambda i: _gateway("claim", i, {}), lambda i, b: _gateway("result", i, b)),
+        args=(r.request_id, lambda i: _gateway("claim", i, {"ticket": r.ticket}), lambda i, b: _tell(i, {**b, "ticket": r.ticket})),
         daemon=True,
     ).start()
     return {"started": True}

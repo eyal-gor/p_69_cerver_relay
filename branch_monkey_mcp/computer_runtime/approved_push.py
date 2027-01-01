@@ -23,12 +23,15 @@ approved commit. It runs that commit's code as the owner, outside the lock, so
 the page says so when it asks.
 
 The repository belongs to the agent, so nothing in it is trusted:
-  - its hooks and its config never run. Git works in a copy of our own and only
-    reads the agent's objects (GIT_ALTERNATE_OBJECT_DIRECTORIES).
+  - its hooks and its config never run. Git works in a copy of our own.
+  - its objects are not believed. Git shows an object without checking that it
+    is what its name says, so an agent could show one thing and push another.
+    _take brings them into our copy, which names each one by its contents. What
+    the page shows and what is pushed are both read from there.
   - the address comes from push.json, never from the repository.
   - only forward: the new commit must stand on what the remote has now. Never
     forced.
-A release folder must be outside the project, or the agent could prepare it.
+A release folder must be outside every project, or an agent could prepare it.
 """
 
 from __future__ import annotations
@@ -37,9 +40,12 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+
+from . import agent_policy, project_scope
 
 HOME = Path.home()
 SETTINGS = HOME / ".cerver" / "push.json"
@@ -61,6 +67,15 @@ class PushRefused(Exception):
 
 def _under(path: Path, parent: Path) -> bool:
     return path == parent or parent in path.parents
+
+
+def _agent_folders() -> List[Path]:
+    """Every folder a locked session may write in."""
+    try:
+        listed = [f for folders in project_scope.projects().values() for f in folders]
+    except PermissionError as e:
+        raise PushRefused("The project list on this computer can't be read.") from e
+    return [Path(f).expanduser().resolve() for f in [*listed, agent_policy.WORK_ROOT]]
 
 
 def settings(project: str) -> Dict[str, Any]:
@@ -88,8 +103,8 @@ def settings(project: str) -> Dict[str, Any]:
         if not isinstance(release, dict) or not release.get("folder") or not str(release.get("run") or "").strip():
             raise PushRefused("A release in push.json needs a folder and a command.")
         place = Path(str(release["folder"])).expanduser().resolve()
-        if _under(place, folder) or _under(folder, place):
-            raise PushRefused("The release folder must be outside the project's folder.")
+        if any(_under(place, f) or _under(f, place) for f in [folder, *_agent_folders()]):
+            raise PushRefused("The release folder must be outside the folders agents work in.")
         out["release"] = {"folder": place, "run": str(release["run"]).strip()}
     return out
 
@@ -146,6 +161,32 @@ def _copy_for(project: str) -> Path:
     return copy
 
 
+def _whole(copy: Path, base: str, sha: str) -> bool:
+    """Does our copy hold everything between the remote and this commit?"""
+    try:
+        _git(copy, "rev-list", "--objects", "--quiet", sha, f"^{base}", timeout=PUSH_TIMEOUT)
+        return True
+    except subprocess.CalledProcessError:
+        return False
+
+
+def _take(copy: Path, objects: Path, base: str, sha: str) -> None:
+    """Bring the commit into our copy. index-pack names every object by its contents,
+    so one that isn't what it claims to be is missing afterwards, and refused."""
+    if _whole(copy, base, sha):
+        return
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    with tempfile.TemporaryFile() as pack:
+        try:
+            subprocess.run(["git", "-C", str(copy), "pack-objects", "-q", "--revs", "--stdout"], env={**env, "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(objects)}, input=f"{sha}\n^{base}\n".encode(), stdout=pack, stderr=subprocess.DEVNULL, check=True, timeout=PUSH_TIMEOUT)
+            pack.seek(0)
+            subprocess.run(["git", "-C", str(copy), "index-pack", "--stdin"], env=env, stdin=pack, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=PUSH_TIMEOUT)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            pass
+    if not _whole(copy, base, sha):
+        raise PushRefused("This commit can't be read whole. Something in the project's repository is missing or damaged.")
+
+
 def look(project: str, branch: str, sha: Optional[str] = None) -> Dict[str, Any]:
     """What a push would do: the commits and files between the remote and this commit. Pushes nothing."""
     s = settings(project)
@@ -168,10 +209,17 @@ def look(project: str, branch: str, sha: Optional[str] = None) -> Dict[str, Any]
         _git(copy, "merge-base", "--is-ancestor", base, sha, objects=objects)
     except subprocess.CalledProcessError:
         raise PushRefused(f"{s['branch']} has newer commits. Merge them into the branch first.")
-    count = int(_git(copy, "rev-list", "--count", f"{base}..{sha}", objects=objects))
-    log = _git(copy, "log", "--no-show-signature", f"-{MAX_COMMITS}", "--format=%h%x1f%s%x1e", f"{base}..{sha}", objects=objects)
-    commits = [dict(zip(("id", "title"), c.strip().split("\x1f"))) for c in log.split("\x1e") if c.strip()]
-    files = [f for f in _git(copy, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, sha, objects=objects).split("\0") if f]
+    _take(copy, objects, base, sha)
+    # A faked history could have passed the check above.
+    try:
+        _git(copy, "merge-base", "--is-ancestor", base, sha)
+    except subprocess.CalledProcessError:
+        raise PushRefused(f"{s['branch']} has newer commits. Merge them into the branch first.")
+    count = int(_git(copy, "rev-list", "--count", f"{base}..{sha}"))
+    # NUL is the one character a title can't hold.
+    log = _git(copy, "log", "--no-show-signature", f"-{MAX_COMMITS}", "--format=%h%x00%s%x00", f"{base}..{sha}").split("\0")
+    commits = [{"id": i.strip(), "title": t} for i, t in zip(log[::2], log[1::2])]
+    files = [f for f in _git(copy, "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", base, sha).split("\0") if f]
     return {
         "sha": sha, "base": base, "branch": branch, "to": s["branch"], "remote": s["remote"],
         "commits": commits, "commit_count": count, "files": files[:MAX_FILES], "file_count": len(files),
@@ -187,7 +235,7 @@ def push(project: str, sha: str, expect: Optional[Dict[str, Any]] = None) -> Dic
             raise PushRefused("push.json changed after the owner said yes. Ask again.")
     s = settings(project)
     try:
-        _git(_copy_for(project), "push", "-q", "--no-verify", s["remote"], f"{sha}:refs/heads/{s['branch']}", objects=_git_dir(s["folder"]) / "objects", timeout=PUSH_TIMEOUT)
+        _git(_copy_for(project), "push", "-q", "--no-verify", s["remote"], f"{sha}:refs/heads/{s['branch']}", timeout=PUSH_TIMEOUT)
     except subprocess.CalledProcessError:
         raise PushRefused("GitHub refused the push.")
     return now
