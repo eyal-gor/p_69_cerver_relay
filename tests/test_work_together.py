@@ -165,3 +165,42 @@ def test_a_question_moves_to_another_computer_but_never_back_to_one_that_started
     got, mini, again, air = asyncio.run(go())
     assert again == [] and len(mini) == 1 and len(air) <= 1
     assert LOST in got.get("error", "") or got["computer"] == "air"
+
+
+def test_a_lost_project_list_never_empties_the_computers(cerver, tmp_path, monkeypatch):
+    """The real list code on both sides, with the page used before the computer is back."""
+    import json
+    from branch_monkey_mcp.computer_runtime import agent_policy, cloud_projects as cp, project_scope
+    for d in ("shop", "blog", "new", "later"):
+        (tmp_path / "Code" / d).mkdir(parents=True)
+    f = tmp_path / ".cerver" / "projects.json"
+    f.parent.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(project_scope, "PROJECTS_FILE", str(f))
+    monkeypatch.setattr(cp, "SYNCED_FILE", str(f.parent / "synced.json"))
+    monkeypatch.setattr(agent_policy, "RULES_FILE", str(tmp_path / "none"))
+    monkeypatch.setattr(agent_policy, "POLICY_FILE", str(tmp_path / "none2"))
+
+    def send(path, body):
+        r = httpx.post(cerver + path, json=body, timeout=10)
+        r.raise_for_status()
+        return r.json()
+
+    def sync():
+        return cp.sync(lambda b: send("/v2/project-folders/sync", {"compute_id": "mini", **b}), lambda listed: ({}, []))
+
+    def page(project, *folders):
+        send("/page", {"computer": "mini", "project": project, "folders": list(folders)})
+    f.write_text(json.dumps({"shop": "~/Code/shop", "blog": "~/Code/blog"}))
+    for used_first in (0, 1, 3):
+        send("/forget", {})
+        for _ in range(used_first):
+            page("new", "~/Code/new")
+        sync()
+        sync()
+        got = json.loads(f.read_text())
+        assert set(got) == {"shop", "blog"} | ({"new"} if used_first else set())
+    page("blog")
+    page("later", "~/Code/later")
+    sync()
+    assert set(json.loads(f.read_text())) == {"shop", "new", "later"}

@@ -175,10 +175,13 @@ def sync(post: Post, look: Callable[[Listed], Tuple[Dict[str, str], List[Dict[st
             send = changes(now, base if before is not None else {})
             git, found = look(now)
             got = post({"changes": send, "git": git, "found": found, "has": now})
-            if got.get("version") == 1 and now and send != now:
-                # Cerver had nothing for this computer: a new id, or a lost record.
-                # Its empty list means "never heard", not "remove everything".
-                got = post({"changes": dict(now), "git": git, "found": found, "has": now})
+            if got.get("first"):
+                # Cerver never heard this computer's list: a new id, or a lost
+                # record. What it has is not the whole list, also when the owner
+                # already added something on the page. Ours goes up whole first.
+                got = post({"all": True, "changes": dict(now), "git": git, "found": found, "has": now})
+                if got.get("first"):
+                    raise ValueError("Cerver didn't keep the project list")
             cloud = got.get("projects")
             if not isinstance(cloud, dict) or not all(isinstance(v, list) and all(isinstance(f, str) for f in v) for v in cloud.values()):
                 raise ValueError("Cerver sent no project list")

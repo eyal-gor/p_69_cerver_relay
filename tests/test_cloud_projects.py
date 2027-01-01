@@ -14,11 +14,13 @@ class Cloud:
 
     def __init__(self, **projects):
         self.projects, self.refused, self.posts, self.during = projects, {}, [], None
-        self.version = 1 if projects else 0
+        self.synced = True
 
     def __call__(self, body):
         self.posts.append(body)
-        self.version += 1
+        if not self.synced and not body.get("all"):
+            return {"first": True, "projects": {}, "refused": {}}
+        self.synced = True
         for k, v in body["changes"].items():
             self.projects.pop(k, None) if v is None else self.projects.__setitem__(k, v)
             self.refused.pop(k, None)
@@ -27,7 +29,7 @@ class Cloud:
         self.has = body["has"]
         if self.during:
             self.during()
-        return {"projects": dict(self.projects), "refused": dict(self.refused), "version": self.version}
+        return {"projects": dict(self.projects), "refused": dict(self.refused)}
 
 
 @pytest.fixture
@@ -181,10 +183,11 @@ def test_when_cerver_has_lost_the_list_it_gets_it_back(home):
     """A lost record, or a new computer id. It must never empty the file."""
     put({"shop": "~/Code/shop", "blog": "~/Code/blog"})
     sync(Cloud())
-    new = Cloud()
+    new = Cloud(added=["~/Code/new"])  # the owner used the page before this computer was back
+    new.synced = False
     sync(new)
-    assert have() == {"shop": "~/Code/shop", "blog": "~/Code/blog"}
-    assert set(new.projects) == {"shop", "blog"}
+    assert have() == {"shop": "~/Code/shop", "blog": "~/Code/blog", "added": ["~/Code/new"]}
+    assert set(new.projects) == {"shop", "blog", "added"}
     new.projects.clear()  # the owner removed them on the page: that does count
     sync(new)
     assert have() == {}
@@ -212,3 +215,10 @@ def test_a_folder_inside_another_is_refused_because_an_agent_could_swap_it(home)
     assert "shop" in sync(c)["refused"] and have() == {"shop": "~/Code/shop"}
     c.projects["shop"] = ["~/Code/shop/sub"]  # moved there: nothing is around it any more
     assert sync(c)["refused"] == {} and have() == {"shop": ["~/Code/shop/sub"]}
+
+
+def test_a_cerver_that_keeps_nothing_changes_nothing(home):
+    put({"shop": "~/Code/shop"})
+    with pytest.raises(ValueError):
+        sync(lambda body: {"first": True, "projects": {}})
+    assert have() == {"shop": "~/Code/shop"}
