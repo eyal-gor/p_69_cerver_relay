@@ -39,6 +39,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -137,6 +139,21 @@ def commit_of(folder: Path, branch: str) -> str:
     return found
 
 
+def _login() -> List[str]:
+    """Git options that use the GitHub CLI's login, for one command and for GitHub only.
+
+    From the background git has no login of its own here. Nothing is saved in
+    git's settings, and git asks gh for the token itself: it is never in the
+    command, the environment or our output. The empty one first keeps other
+    helpers from storing it.
+    """
+    gh = shutil.which("gh")
+    if not gh:
+        return []
+    key = "credential.https://github.com.helper"
+    return ["-c", f"{key}=", "-c", f"{key}=!{shlex.quote(os.path.abspath(gh))} auth git-credential"]
+
+
 def _git(copy: Path, *args: str, objects: Optional[Path] = None, timeout: int = 60) -> str:
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_TERMINAL_PROMPT="0", GIT_ALLOW_PROTOCOL=os.environ.get("CERVER_PUSH_PROTOCOLS", "https:ssh"))
@@ -195,7 +212,7 @@ def look(project: str, branch: str, sha: Optional[str] = None) -> Dict[str, Any]
         raise PushRefused("That isn't a commit.")
     copy, objects = _copy_for(project), _git_dir(s["folder"]) / "objects"
     try:
-        _git(copy, "fetch", "-q", "--no-tags", s["remote"], f"+refs/heads/{s['branch']}:refs/cerver/base", timeout=PUSH_TIMEOUT)
+        _git(copy, *_login(), "fetch", "-q", "--no-tags", s["remote"], f"+refs/heads/{s['branch']}:refs/cerver/base", timeout=PUSH_TIMEOUT)
         base = _git(copy, "rev-parse", "refs/cerver/base").strip()
     except subprocess.CalledProcessError:
         raise PushRefused("This computer can't read the remote. Is its owner signed in to GitHub here?")
@@ -235,7 +252,7 @@ def push(project: str, sha: str, expect: Optional[Dict[str, Any]] = None) -> Dic
             raise PushRefused("push.json changed after the owner said yes. Ask again.")
     s = settings(project)
     try:
-        _git(_copy_for(project), "push", "-q", "--no-verify", s["remote"], f"{sha}:refs/heads/{s['branch']}", timeout=PUSH_TIMEOUT)
+        _git(_copy_for(project), *_login(), "push", "-q", "--no-verify", s["remote"], f"{sha}:refs/heads/{s['branch']}", timeout=PUSH_TIMEOUT)
     except subprocess.CalledProcessError:
         raise PushRefused("GitHub refused the push.")
     return now
@@ -251,8 +268,8 @@ def release(project: str, sha: str) -> Dict[str, Any]:
     try:
         if not (place / ".git").exists():
             place.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["git", "clone", "-q", s["remote"], str(place)], check=True, capture_output=True, timeout=PUSH_TIMEOUT * 2)
-        _git(place, "fetch", "-q", "--no-tags", s["remote"], s["branch"], timeout=PUSH_TIMEOUT)
+            subprocess.run(["git", *_login(), "clone", "-q", s["remote"], str(place)], check=True, capture_output=True, timeout=PUSH_TIMEOUT * 2)
+        _git(place, *_login(), "fetch", "-q", "--no-tags", s["remote"], s["branch"], timeout=PUSH_TIMEOUT)
         _git(place, "checkout", "-q", "--force", "--detach", sha)
         # Ignored files stay: the owner's .env lives there.
         _git(place, "clean", "-qfd")

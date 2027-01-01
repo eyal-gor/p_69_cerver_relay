@@ -220,3 +220,62 @@ def test_the_ticket_goes_back_and_a_lost_report_is_sent_again(monkeypatch):
     assert done.wait(10)
     assert sent[0] == ("claim", "pr_1", {"ticket": "t"})
     assert [s[0] for s in sent[1:]] == ["result", "result"] and sent[2][2]["ticket"] == "t" and sent[2][2]["status"] == "failed"
+
+
+TOKEN = "ghs_notARealToken"
+
+
+@pytest.fixture
+def gh(tmp_path, monkeypatch):
+    """A stand-in for the GitHub CLI, in a folder with a space in its name."""
+    f = tmp_path / "my tools" / "gh"
+    f.parent.mkdir()
+    f.write_text(f"#!/bin/sh\necho \"$*\" >> '{tmp_path}/asked'\necho username=me\necho password={TOKEN}\n")
+    f.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{f.parent}:{ap.os.environ['PATH']}")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    (tmp_path / "gitconfig").write_text("[credential]\n\thelper = \"!f() { echo other >> '%s/other'; }; f\"\n" % tmp_path)
+    return tmp_path
+
+
+def _fill(host):
+    return subprocess.run(["git", *ap._login(), "credential", "fill"], input=f"protocol=https\nhost={host}\n\n", capture_output=True, text=True, env={**ap.os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/usr/bin/false"})
+
+
+def test_ghs_login_is_for_github_only_and_no_other_helper_sees_it(gh):
+    assert f"password={TOKEN}" in _fill("github.com").stdout
+    assert (gh / "asked").read_text() == "auth git-credential get\n"
+    assert not (gh / "other").exists()
+    for host in ("example.com", "github.com.example.com", "gist.github.com"):
+        assert TOKEN not in _fill(host).stdout
+    assert (gh / "asked").read_text().count("\n") == 1
+
+
+def test_only_fetch_and_push_get_the_login_and_it_is_kept_nowhere(world, gh, monkeypatch, capfd, caplog):
+    ran, real = [], subprocess.run
+
+    def run(argv, *a, **k):
+        ran.append((argv, k.get("env") or {}))
+        return real(argv, *a, **k)
+    monkeypatch.setattr(ap.subprocess, "run", run)
+    world.write(release={"folder": str(world.tmp / "rel"), "run": "true"})
+    sha = commit(world.repo, "b.txt")
+    before = (gh / "gitconfig").read_text()
+    seen = ap.look("demo", "work")
+    ap.push("demo", sha, seen)
+    ap.release("demo", sha)
+    cmds = [(" ".join(argv), env) for argv, env in ran if argv[0] == "git"]
+    with_login = [c for c, _ in cmds if "git-credential" in c]
+    assert with_login and all(any(f" {w} " in c for w in ("fetch", "push", "clone")) for c in with_login)
+    assert all("git-credential" in c for c, _ in cmds if " -q --no-tags " in c or " --no-verify " in c)
+    assert not any(TOKEN in c or TOKEN in str(env) for c, env in cmds)
+    assert (gh / "gitconfig").read_text() == before
+    for c in [*ap.COPIES.glob("*/config"), world.tmp / "rel" / ".git" / "config"]:
+        assert "credential" not in c.read_text()
+    out = capfd.readouterr()
+    assert TOKEN not in out.out + out.err + caplog.text + json.dumps(seen)
+
+
+def test_without_gh_git_uses_its_own_login(monkeypatch):
+    monkeypatch.setattr(ap.shutil, "which", lambda _: None)
+    assert ap._login() == []

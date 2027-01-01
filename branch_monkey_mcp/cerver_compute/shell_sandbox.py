@@ -19,6 +19,7 @@ import asyncio
 import os
 import shutil
 import signal
+import subprocess
 import time
 import uuid
 from typing import Any, Dict, List, Optional
@@ -109,28 +110,31 @@ def _signal(pid: int, sig: int) -> None:
         pass
 
 
-async def _children(pid: int) -> List[int]:
+def _children(pids: List[int]) -> List[int]:
     try:
-        p = await asyncio.create_subprocess_exec("pgrep", "-P", str(pid), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        out, _ = await p.communicate()
-    except OSError:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
         return []
-    return [int(x) for x in out.split()]
+    pairs = [line.split() for line in out.splitlines()]
+    return [int(p[0]) for p in pairs if len(p) == 2 and int(p[1]) in pids]
 
 
-async def _kill_all(pid: int) -> None:
-    """Stop a command and everything it started.
+def _kill_all(pid: int) -> None:
+    """Stop a command and everything still under it.
 
     Killing the shell alone left its programs running, and the caller waiting
     for them past the limit. Each one is paused before its children are looked
     up, so it can't start another in between.
+
+    Never awaits: on a Mac, newer Pythons take a paused child for a finished one
+    and wait for it on the event loop, so the kill has to come first.
     """
     found, look = [], [pid]
     while look:
-        p = look.pop()
-        _signal(p, signal.SIGSTOP)
-        found.append(p)
-        look += await _children(p)
+        for p in look:
+            _signal(p, signal.SIGSTOP)
+        found += look
+        look = [p for p in _children(look) if p not in found]
     for p in found:
         _signal(p, signal.SIGKILL)
 
@@ -206,7 +210,9 @@ async def run_in_shell_sandbox(
         exit_code = proc.returncode if proc.returncode is not None else 0
         timed_out = False
     except asyncio.TimeoutError:
-        await _kill_all(proc.pid)
+        # Once the shell has ended, its number may belong to another program.
+        if proc.returncode is None:
+            _kill_all(proc.pid)
         try:
             out, err = await asyncio.wait_for(proc.communicate(), timeout=5)
         except asyncio.TimeoutError:
