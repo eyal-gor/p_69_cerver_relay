@@ -18,6 +18,14 @@ from ..kompany_local_transport.relay_forwarding import execute_local_request
 
 INITIAL_RECONNECT_DELAY = 1.0
 MAX_RECONNECT_DELAY = 30.0
+# An open line can still be a dead one: the gateway stays connected and drops
+# what this computer sends. The websocket's own pings can't see that, because
+# Cloudflare answers them before they reach the gateway's code. So the relay
+# asks the gateway itself, and opens a new line after two questions in a row
+# without an answer.
+LINE_CHECK_EVERY = 60.0
+LINE_CHECK_WAIT = 10.0
+LINE_CHECK_MISSES = 2
 RECONNECT_BACKOFF_MULTIPLIER = 2.0
 
 StatusCallback = Callable[[str], None]
@@ -105,6 +113,7 @@ class CerverConnectTransport:
 
         self._running = False
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
+        self._pong = asyncio.Event()
 
     def _emit_status(self, status: str) -> None:
         """Invoke the ``on_status`` callback if one was provided."""
@@ -175,8 +184,14 @@ class CerverConnectTransport:
             ping_interval=30,
             ping_timeout=10,
             close_timeout=10,
+            # Compression makes each message lean on the ones before it. The
+            # gateway's end can lose that memory while the line stays open;
+            # then our answers unpack to garbage, which it silently drops.
+            compression=None,
         ) as ws:
             self._ws = ws
+            stuck = asyncio.Event()
+            watch = asyncio.create_task(self._watch_line(ws, stuck))
             self._emit_status("connected")
 
             # Dispatch each gateway request as its own task so a long-
@@ -191,10 +206,45 @@ class CerverConnectTransport:
             # send-response; the websockets library serializes sends on
             # the underlying connection, so concurrent _send_json calls
             # are safe.
-            async for raw in ws:
-                asyncio.create_task(self._handle_message_safely(raw))
+            try:
+                async for raw in ws:
+                    asyncio.create_task(self._handle_message_safely(raw))
+            finally:
+                watch.cancel()
+                if self._ws is ws:
+                    self._ws = None
+                if stuck.is_set():
+                    raise ConnectionError("the line was open but the gateway didn't answer on it")
 
-        self._ws = None
+    async def _watch_line(self, ws: Any, stuck: asyncio.Event) -> None:
+        """Ask the gateway for a sign of life; close the line when none comes.
+
+        Closing ends the read loop in :meth:`_connect_once`, and :meth:`run`
+        opens a new line. One late answer is forgiven, so a busy moment
+        doesn't cut off work that is waiting for this line.
+        """
+        misses = 0
+        while True:
+            # After a miss, ask again at once.
+            if not misses:
+                await asyncio.sleep(LINE_CHECK_EVERY)
+            self._pong.clear()
+            try:
+                await asyncio.wait_for(self._ask_gateway(ws), LINE_CHECK_WAIT)
+                misses = 0
+            except asyncio.TimeoutError:
+                misses += 1
+            except websockets.ConnectionClosed:
+                return
+            if misses >= LINE_CHECK_MISSES:
+                stuck.set()
+                await ws.close()
+                return
+
+    async def _ask_gateway(self, ws: Any) -> None:
+        """One question and its answer. The send can hang too, when nobody reads."""
+        await ws.send(json.dumps({"type": "ping"}))
+        await self._pong.wait()
 
     async def _handle_message_safely(self, raw: str) -> None:
         """Run :meth:`_handle_message`, logging and swallowing any error.
@@ -218,7 +268,8 @@ class CerverConnectTransport:
         """Decode and dispatch a single inbound gateway frame.
 
         Parses ``raw`` as JSON and routes by ``type``: ``connected`` fires
-        the ``on_connected`` callback, ``ping`` replies with ``pong``, and
+        the ``on_connected`` callback, ``ping`` replies with ``pong``,
+        ``pong`` shows :meth:`_watch_line` the line works, and
         ``request`` is executed locally via :meth:`_execute_request` with the
         response sent back. Non-JSON or unrecognized frames are ignored.
 
@@ -238,6 +289,10 @@ class CerverConnectTransport:
 
         if msg_type == "ping":
             await self._send_json({"type": "pong"})
+            return
+
+        if msg_type == "pong":
+            self._pong.set()
             return
 
         if msg_type != "request":
