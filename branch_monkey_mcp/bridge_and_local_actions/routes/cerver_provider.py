@@ -27,6 +27,7 @@ from ...cerver_compute.shell_sandbox import (
     get_shell_sandbox,
     run_in_shell_sandbox,
 )
+from ...computer_runtime import project_scope
 from ..agent_manager import agent_manager
 from ...cerver_compute import jobs as job_log
 from .agents import get_workflow_summary
@@ -151,6 +152,32 @@ async def create_provider_session(request: CreateProviderSessionRequest):
     except PermissionError as exc:
         # Someone else's session on a machine with no guest fence: refuse.
         raise HTTPException(status_code=409, detail=str(exc))
+
+
+class QuestionRequest(BaseModel):
+    """One question to the owner's Claude: the command, and who asked."""
+
+    command: str
+    timeout: Optional[int] = DEFAULT_TIMEOUT_SECONDS
+    metadata: Dict[str, Any] = {}
+
+
+@router.post("/provider/question")
+async def answer_question(request: QuestionRequest):
+    """Answer one question with the owner's Claude, in one call.
+
+    Cerver may give the same question to another computer when this one stops,
+    so only the exact question command is taken here. It gets an empty folder
+    and no tools: running it twice changes nothing.
+    """
+    if not project_scope.is_model_step(request.command):
+        raise HTTPException(status_code=400, detail="Only a question for the owner's Claude can be asked here")
+    metadata = {k: request.metadata[k] for k in ("session_name", "project_slug") if k in request.metadata}
+    box = await create_provider_session(CreateProviderSessionRequest(engine="shell", metadata={**metadata, "access": "none"}))
+    try:
+        return await run_provider_session(box["sandbox_id"], ProviderRunRequest(code=request.command, timeout=request.timeout))
+    finally:
+        delete_shell_sandbox(box["sandbox_id"])
 
 
 @router.post("/provider/sandboxes/{sandbox_id}/run")

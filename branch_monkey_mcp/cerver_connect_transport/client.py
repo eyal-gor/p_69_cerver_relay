@@ -15,6 +15,7 @@ from urllib.parse import quote
 import websockets
 
 from ..kompany_local_transport.relay_forwarding import execute_local_request
+from .work import WorkTaker
 
 INITIAL_RECONNECT_DELAY = 1.0
 MAX_RECONNECT_DELAY = 30.0
@@ -58,7 +59,7 @@ def build_cerver_connect_ws_url(cerver_url: str, compute_id: str, api_token: str
     else:
         ws_base = base
 
-    return f"{ws_base}/v2/connect/ws?compute_id={quote(compute_id)}&token={quote(api_token)}"
+    return f"{ws_base}/v2/connect/ws?compute_id={quote(compute_id)}&token={quote(api_token)}&pulls=1"
 
 
 class CerverConnectTransport:
@@ -114,6 +115,9 @@ class CerverConnectTransport:
         self._running = False
         self._ws: Optional[websockets.WebSocketClientProtocol] = None
         self._pong = asyncio.Event()
+        # Work comes this way. The line rings for it, carries live text, and
+        # still brings requests from a Cerver that doesn't keep a queue.
+        self._work = WorkTaker(cerver_url=cerver_url, api_token=api_token, compute_id=compute_id, run=self._execute_request)
 
     def _emit_status(self, status: str) -> None:
         """Invoke the ``on_status`` callback if one was provided."""
@@ -129,6 +133,14 @@ class CerverConnectTransport:
         the coroutine is cancelled, after closing the socket.
         """
         self._running = True
+        taking = asyncio.create_task(self._work.run())
+        try:
+            await self._keep_line()
+        finally:
+            taking.cancel()
+            await self.close()
+
+    async def _keep_line(self) -> None:
         reconnect_attempts = 0
 
         while self._running:
@@ -148,8 +160,6 @@ class CerverConnectTransport:
                     MAX_RECONNECT_DELAY,
                 )
                 await asyncio.sleep(delay)
-
-        await self.close()
 
     async def close(self) -> None:
         """Stop the connect loop and close the websocket.
@@ -293,6 +303,10 @@ class CerverConnectTransport:
 
         if msg_type == "pong":
             self._pong.set()
+            return
+
+        if msg_type == "work":
+            self._work.ring()
             return
 
         if msg_type != "request":
